@@ -1,0 +1,16 @@
+[package]
+name = "krotonik"
+version = "0.1.0"
+edition = "2024"
+description = "Discord bot for slodziaki (Rust port of slodziaki_bot)"
+license = "MIT"
+
+[dependencies]
+chrono = { version = "0.4.45", features = ["clock"] }
+dotenvy = "0.15.7"
+indexmap = "2.14.2"
+percent-encoding = "2"
+serde_json = "1"
+sqlx = { version = "0.9.1", default-features = false, features = ["mysql", "runtime-tokio", "tls-rustls-ring"] }
+tokio = { version = "1.54.1", features = ["full"] }
+url = "2.5.9"
