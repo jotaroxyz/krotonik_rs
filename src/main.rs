@@ -1,15 +1,16 @@
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use krotonik::config;
-use krotonik::logger::root;
-use krotonik::storage::{self, Key, parse_database_url};
+use krotonik::app::App;
+use krotonik::modules::{self, BotContext, Modules};
+use krotonik::{client, config, logger, storage};
 
-/// Phase 1 entry point: configuration and MariaDB connectivity.
-/// The Discord client, modules and commands are ported next.
+/// Starts the gateway, runs the module lifecycle and shuts down on a signal, storage failure
+/// or gateway exit.
 #[tokio::main]
 async fn main() -> ExitCode {
     dotenvy::dotenv().ok();
-    let log = root().scope("app");
+    let log = logger::root().scope("app");
 
     let config = match config::load() {
         Ok(config) => config,
@@ -18,35 +19,87 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    logger::set_root_level(config.log_level);
     log.info(format!(
         "Configuration loaded (guild {}, owner {})",
         config.guild_id.as_deref().unwrap_or("global"),
         config.owner_id.as_deref().unwrap_or("unset"),
     ));
 
-    let spec = match parse_database_url(&config.database_url) {
+    let spec = match storage::parse_database_url(&config.database_url) {
         Ok(spec) => spec,
         Err(error) => {
             log.error(error);
             return ExitCode::FAILURE;
         }
     };
+    let modules = match Modules::new(vec![Arc::new(modules::storage::Storage::new(spec))]) {
+        Ok(modules) => modules,
+        Err(error) => {
+            log.error_with("Failed to build the module registry", &error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let app = Arc::new(App::new(config, Arc::new(modules)));
 
-    if let Err(error) = storage::init(&spec).await {
-        log.error(error);
+    // a latched storage failure requests shutdown through the same path as a signal.
+    let (failure_tx, mut failure_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let callback = {
+        let failure_tx = failure_tx.clone();
+        Arc::new(move || {
+            let _ = failure_tx.try_send(());
+        })
+    };
+    storage::on_storage_failure(callback).await;
+
+    let (mut client, ready) = match client::build(app.clone()).await {
+        Ok(built) => built,
+        Err(error) => {
+            log.error_with("Failed to build the Discord client", &error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let shard_manager = client.shard_manager.clone();
+    let bot = BotContext::new(app.clone(), client.http.clone());
+
+    if let Err(error) = app.modules.initialize(&bot, false).await {
+        log.error_with("Failed to initialize modules", &error);
+        app.modules.shutdown(&bot).await;
         return ExitCode::FAILURE;
     }
 
-    match storage::get(Key::Channels).await {
-        Ok(Some(value)) => log.info(format!("Storage read ok: channels = {value:?}")),
-        Ok(None) => log.info("Storage read ok: no channels dataset yet"),
-        Err(error) => {
-            log.error(error);
-            storage::close().await;
+    let mut gateway = tokio::spawn(async move { client.start().await });
+
+    tokio::select! {
+        result = &mut gateway => {
+            log.error_with("Gateway exited during startup", &result);
+            app.modules.shutdown(&bot).await;
             return ExitCode::FAILURE;
         }
+        signal = ready => match signal {
+            Ok(Ok(())) => log.info("Startup complete"),
+            Ok(Err(error)) => {
+                log.error(error);
+                app.modules.shutdown(&bot).await;
+                shard_manager.shutdown_all().await;
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {
+                log.error("Ready signal dropped");
+                app.modules.shutdown(&bot).await;
+                shard_manager.shutdown_all().await;
+                return ExitCode::FAILURE;
+            }
+        },
     }
 
-    storage::close().await;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => log.info("Shutting down..."),
+        Some(()) = failure_rx.recv() => log.error("Shutting down after a storage failure"),
+        result = &mut gateway => log.error_with("Gateway exited", &result),
+    }
+
+    app.modules.shutdown(&bot).await;
+    shard_manager.shutdown_all().await;
     ExitCode::SUCCESS
 }

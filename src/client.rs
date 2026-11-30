@@ -1,0 +1,171 @@
+use std::sync::Arc;
+
+use anyhow::Result;
+use serenity::all::{
+    ActivityData, Client, Context, CreateMessage, EventHandler, GatewayIntents, Guild, Member,
+    OnlineStatus, Ready, UnavailableGuild,
+};
+use serenity::async_trait;
+use tokio::sync::oneshot;
+
+use crate::app::App;
+use crate::config::{ActivityType, Status};
+use crate::logger::root;
+use crate::modules::BotContext;
+use crate::storage::{self, Key, Value};
+
+/// Privileged intents (`GUILD_MEMBERS`, `GUILD_PRESENCES`, `MESSAGE_CONTENT`) must be enabled
+/// in the Discord developer portal.
+fn intents() -> GatewayIntents {
+    GatewayIntents::GUILDS
+        | GatewayIntents::GUILD_MESSAGES
+        | GatewayIntents::GUILD_MEMBERS
+        | GatewayIntents::MESSAGE_CONTENT
+        | GatewayIntents::GUILD_VOICE_STATES
+        | GatewayIntents::GUILD_PRESENCES
+        | GatewayIntents::GUILD_MESSAGE_REACTIONS
+        | GatewayIntents::DIRECT_MESSAGES
+        | GatewayIntents::DIRECT_MESSAGE_REACTIONS
+}
+
+fn activity(app: &App) -> ActivityData {
+    let name = app.config.activity.as_str();
+    match app.config.activity_type {
+        ActivityType::Playing => ActivityData::playing(name),
+        ActivityType::Watching => ActivityData::watching(name),
+        ActivityType::Listening => ActivityData::listening(name),
+        ActivityType::Competing => ActivityData::competing(name),
+        ActivityType::Streaming => ActivityData::playing(name),
+    }
+}
+
+fn status(app: &App) -> OnlineStatus {
+    match app.config.status {
+        Status::Online => OnlineStatus::Online,
+        Status::Idle => OnlineStatus::Idle,
+        Status::Dnd => OnlineStatus::DoNotDisturb,
+        Status::Invisible => OnlineStatus::Invisible,
+    }
+}
+
+pub struct Handler {
+    app: Arc<App>,
+    ready: std::sync::Mutex<Option<oneshot::Sender<Result<(), String>>>>,
+}
+
+impl Handler {
+    pub fn new(app: Arc<App>, ready: oneshot::Sender<Result<(), String>>) -> Self {
+        Self {
+            app,
+            ready: std::sync::Mutex::new(Some(ready)),
+        }
+    }
+
+    fn signal_ready(&self, result: Result<(), String>) {
+        if let Some(sender) = self
+            .ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = sender.send(result);
+        }
+    }
+}
+
+#[async_trait]
+impl EventHandler for Handler {
+    async fn ready(&self, ctx: Context, ready: Ready) {
+        let log = root().scope("clientReady");
+        log.info(format!("Bot is ready! Logged in as {}", ready.user.tag()));
+        log.info(format!("Serving {} guild(s)", ready.guilds.len()));
+
+        let bot = BotContext::new(self.app.clone(), ctx.http.clone());
+        match self.app.modules.initialize(&bot, true).await {
+            Ok(()) => self.signal_ready(Ok(())),
+            Err(error) => {
+                log.error_with("Failed to initialize post-ready modules", &error);
+                self.signal_ready(Err(error.to_string()));
+            }
+        }
+    }
+
+    async fn guild_create(&self, ctx: Context, guild: Guild, is_new: Option<bool>) {
+        let log = root().scope("guildCreate");
+        // With no GUILD_ID configured the bot is meant to serve any guild it is invited to.
+        // Unlike the TypeScript bot, it does not leave `unexpected` guilds in that mode.
+        if let Some(expected) = &self.app.config.guild_id {
+            if guild.id.to_string() != *expected {
+                log.info(format!(
+                    "Bot joined an unexpected guild: {} ({})",
+                    guild.name, guild.id
+                ));
+                if let Err(error) = guild.leave(&ctx.http).await {
+                    log.error_with("Failed to leave unexpected guild", &error);
+                }
+            }
+        } else {
+            log.info(format!(
+                "Bot joined guild: {} ({}), new: {}",
+                guild.name,
+                guild.id,
+                is_new.unwrap_or(false)
+            ));
+        }
+    }
+
+    async fn guild_delete(&self, _ctx: Context, incomplete: UnavailableGuild, full: Option<Guild>) {
+        let name = full.map(|guild| guild.name).unwrap_or_default();
+        root()
+            .scope("guildDelete")
+            .info(format!("Left guild: {name} ({})", incomplete.id));
+    }
+
+    async fn guild_member_addition(&self, ctx: Context, member: Member) {
+        let log = root().scope("guildMemberAdd");
+        let name = member
+            .user
+            .global_name
+            .clone()
+            .unwrap_or_else(|| member.user.name.clone());
+        log.info(format!("New guild member: {name} ({})", member.user.id));
+
+        let channels = match storage::get(Key::Channels).await {
+            Ok(Some(Value::Map(channels))) => channels,
+            Ok(_) => return,
+            Err(error) => {
+                log.error_with("Failed to read channels for welcome message", error);
+                return;
+            }
+        };
+        let (Some(welcome), Some(verify)) = (channels.get("welcome"), channels.get("verify"))
+        else {
+            return;
+        };
+        let Ok(welcome) = welcome.parse::<u64>() else {
+            return;
+        };
+
+        let content = format!(
+            "Witom cie <@{}> bardzo serdecznie! Obczaj <#{}>",
+            member.user.id, verify
+        );
+        if let Err(error) = serenity::model::id::ChannelId::new(welcome)
+            .send_message(&ctx.http, CreateMessage::new().content(content))
+            .await
+        {
+            log.error_with("Failed to send welcome message", &error);
+        }
+    }
+}
+
+/// Builds the client with the required intents, presence and handlers.
+pub async fn build(app: Arc<App>) -> Result<(Client, oneshot::Receiver<Result<(), String>>)> {
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let client = Client::builder(&app.config.token, intents())
+        .event_handler(Handler::new(app.clone(), ready_tx))
+        .activity(activity(&app))
+        .status(status(&app))
+        .await?;
+    Ok((client, ready_rx))
+}

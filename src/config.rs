@@ -82,11 +82,12 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// Empty is treated as missing, matching `validateConfig()` in the TypeScript bot.
 fn required(key: &'static str) -> Result<String, ConfigError> {
-    match env::var(key) {
-        Ok(value) => Ok(value),
-        Err(_) => Err(ConfigError::Missing(key)),
-    }
+    env::var(key)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .ok_or(ConfigError::Missing(key))
 }
 
 fn optional(key: &str) -> Option<String> {

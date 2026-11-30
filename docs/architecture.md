@@ -15,9 +15,18 @@ Rust types replace the dynamic layers; where a constraint was runtime-only in Ty
 | `src/storage/relational.rs` | `src/modules/storage/relational.ts` | row mapping to the shared schema |
 | `src/storage/mod.rs` | `src/modules/storage/config.ts` | lifecycle, per-key serialisation, failure latch |
 | `src/bin/import_legacy.rs` | pre-2.0 JSON persistence | import `data/legacy/*.json` |
+| `src/app.rs` | `ExtendedClient` custom properties | process-wide config + module registry |
+| `src/modules/mod.rs` | `src/handlers/modules.ts` | module trait, dependency sort, staging, reverse shutdown |
+| `src/modules/storage.rs` | `src/modules/storage/index.ts` | storage as a module |
+| `src/client.rs` | `src/index.ts`, `src/events/*` | client build, intents, presence, gateway events |
+| `src/main.rs` | `src/index.ts` | startup, lifecycle, signal/failure shutdown |
 
-not implemented yet: `src/client.rs`, `src/modules/{google,voice,level_system,reaction_roles,track_upload}/`,
-`src/commands/`, `src/events/`, `src/handlers/`.
+serenity's `EventHandler` is a single struct rather than one listener per event, so
+`src/events/*` becomes methods on `client::Handler`. modules that need gateway events (reaction
+roles) receive them from that struct, not by registering listeners themselves.
+
+not implemented yet: `src/modules/{google,voice,level_system,reaction_roles,track_upload}/`,
+`src/commands/`, interaction dispatch/authorisation/cooldowns.
 
 ## lifecycle
 
@@ -25,12 +34,12 @@ mirrors `src/index.ts`:
 
 1. load `.env`, parse and validate configuration, parse `DATABASE_URL`.
 2. initialise storage and fail fast if the database is unreachable.
-3. create the Discord client, load events/modules/commands, initialise modules that run before
-   login (storage, google), then log in.
-4. after `ready`: refresh owner metadata, initialise `post_ready` modules (voice), register
-   commands, set presence.
-5. on `SIGINT`/`SIGTERM`, failed storage or a fatal module error: shut modules down in reverse
-   initialisation order, close storage, close the logger sink, then exit.
+3. create the Discord client (intents, presence), initialise modules that run before login
+   (storage, google), then start the gateway.
+4. after `ready`: initialise `post_ready` modules (voice), register commands, then signal
+   startup complete.
+5. on `SIGINT`/`SIGTERM`, a latched storage failure or a gateway exit: shut modules down in
+   reverse initialisation order, close the logger sink, close storage, stop the shards, exit.
 
 ## storage
 
@@ -70,6 +79,14 @@ after it. commands stay data-first (serenity `CreateCommand` + a dispatch map ke
 name), events stay one handler per Discord event.
 
 ## known differences from the TypeScript bot
+
+- the bot only leaves "unexpected" guilds when `GUILD_ID` is set. the TypeScript bot compares
+  against an unset id and would leave every guild, which contradicts serving any guild.
+- `BOT_ACTIVITY_TYPE=STREAMING` renders as `playing`: serenity requires a Twitch URL for the
+  streaming activity type, and the bot has none to offer.
+- discord.js `debug`/`warn`/`error` client events have no serenity equivalent; the gateway
+  reports transport failures through the start result and shard lifecycle instead.
+- owner display metadata is not refreshed yet (it is only used by embeds, which are not ported).
 
 - music dashboard and its `music` channel handling are not ported. the `music` key stays in
   existing `channels` data so the TypeScript bot can still read the same row set.
