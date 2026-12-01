@@ -1,35 +1,27 @@
 # krotonik
 
-Discord bot for slodziaki. Rust port of [slodziaki_bot](https://github.com/jotaroxyz/slodziaki_bot):
-same MariaDB schema, same commands, same datasets. the music dashboard is intentionally not ported.
+Discord bot for slodziaki: slash commands backed by one MariaDB database, plus a Google Drive
+media pool. Voice playback and the music dashboard are not implemented.
 
-## status
+## commands
 
-| area | state |
+| command | behaviour |
 | --- | --- |
-| config, logger, MariaDB storage | ported |
-| legacy JSON import | ported |
-| Discord client, presence, module registry, gateway events | ported |
-| slash command registry and interaction dispatch | ported |
-| level system and `/level` | ported |
-| reaction roles and `/rr` | ported |
-| nicknames and `/nick` | ported |
-| Google Drive module | ported |
-| `/add funny_image` and `/funny_image` | ported |
-| log forwarding to `channels.logs`, owner metadata | ported |
-| voice playback | intentionally not ported |
+| `/level` | your live activity profile: XP, level, remaining XP, voice minutes, ranks |
+| `/rr create` | interactive wizard to build a reaction-role message (buttons, role/string selects, modals); component ids expire with the session |
+| `/rr list` `/rr delete` `/rr add` `/rr remove` | manage stored reaction-role messages |
+| `/nick clear_all` `/nick cringe_me` `/nick cringe_user` `/nick cringe_all` `/nick niglet` | rename one member, yourself, or everyone |
+| `/add funny_image` | upload an image to the pool |
+| `/funny_image` | post a random image group from the pool |
 
-ported commands: `/level`, `/rr` (create/list/delete/add/remove), `/nick`
-(clear_all/cringe_me/cringe_user/cringe_all/niglet), `/add funny_image` and `/funny_image`. the level system needs
-`channels.scoreboard` configured and distinct from `channels.music`; it tracks message XP, voice
-minutes and maintains the leaderboard message. `/rr create` is an interactive wizard
-(buttons, role/string selects, modals) whose component ids expire with the session.
+The level system needs `channels.scoreboard` configured and distinct from `channels.music`; it
+tracks message XP and voice minutes and maintains the leaderboard message. `/rr` is owner-only.
 
-**warning:** registration overwrites the application's command list. this build registers the
-same five roots as the TypeScript bot (`/add`, `/funny_image`, `/level`, `/nick`, `/rr`), minus
-the removed `/add track` subcommand, so an application used by both bots is fine; anything else
-registered on that application is removed.
-see [docs/architecture.md](docs/architecture.md) for the layout and the porting map.
+**warning:** registration overwrites the application's command list. This build registers five
+roots (`/add`, `/funny_image`, `/level`, `/nick`, `/rr`); anything else registered on the same
+Discord application is removed.
+
+Layout, module lifecycle and design constraints: [docs/architecture.md](docs/architecture.md).
 
 ## prerequisites
 
@@ -39,17 +31,19 @@ see [docs/architecture.md](docs/architecture.md) for the layout and the porting 
   `winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT`, then put
   `%LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_*\mingw64\bin`
   on `PATH`.
-- MariaDB 10.11+ (same schema as the TypeScript bot).
+- MariaDB 10.11+.
 - Google OAuth credentials with Drive access (client id, secret, refresh token). Drive uploads
   use the configured subfolders.
 
 ## setup
 
-1. create the schema (an existing database from the TypeScript bot needs no migration):
+1. create the schema:
 
    ```sh
    mariadb <database> < sql/0001_relational_storage.sql
    ```
+
+   a database created from this file needs no further migration.
 
 2. copy `.env.example` to `.env` and fill in the values. `GUILD_ID` stays empty for global
    command registration; the bot then works in any guild it is invited to.
@@ -87,10 +81,10 @@ Members and Message Content.
 
 ## data
 
-- the shared dataset tables (`StorageKey` and its children) hold the live configuration,
-  including data written by the TypeScript bot. both implementations can read the same database.
-- `data/legacy/*.json` is the pre-2.0 JSON persistence, preserved verbatim. import it into a
-  fresh database with:
+- the dataset tables (`StorageKey` and its children) hold the live configuration: channel and
+  role ids, reaction-role messages, level totals. every dataset is read and written as a whole.
+- `data/legacy/*.json` is the older JSON persistence, preserved verbatim. import it into a fresh
+  database with:
 
   ```sh
   cargo run --bin import-legacy -- data/legacy
@@ -106,5 +100,3 @@ cargo clippy --all-targets
 cargo test
 cargo check --all-targets
 ```
-
-module layout, porting map and design constraints: [docs/architecture.md](docs/architecture.md).
