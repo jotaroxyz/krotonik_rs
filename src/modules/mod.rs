@@ -9,7 +9,6 @@ pub mod google;
 pub mod level_system;
 pub mod reaction_roles;
 pub mod storage;
-pub mod track_upload;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};

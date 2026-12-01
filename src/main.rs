@@ -7,7 +7,6 @@ use krotonik::modules::discord_log::LoggerModule;
 use krotonik::modules::google::{Google, GoogleModule};
 use krotonik::modules::level_system::{LevelModule, LevelSystem};
 use krotonik::modules::reaction_roles::{ReactionRolesHandler, ReactionRolesModule};
-use krotonik::modules::track_upload::{TrackUploadModule, TrackUploads};
 use krotonik::modules::{self, BotContext, Modules};
 use krotonik::{client, config, logger, storage};
 
@@ -46,7 +45,6 @@ async fn main() -> ExitCode {
     ));
     let level = Arc::new(LevelSystem::new(config.guild_id.clone()));
     let reaction_roles = Arc::new(ReactionRolesHandler::new());
-    let track_uploads = Arc::new(TrackUploads::new());
     let modules = match Modules::new(vec![
         Arc::new(modules::storage::Storage::new(spec)),
         Arc::new(GoogleModule {
@@ -58,9 +56,6 @@ async fn main() -> ExitCode {
         }),
         Arc::new(ReactionRolesModule {
             handler: reaction_roles.clone(),
-        }),
-        Arc::new(TrackUploadModule {
-            service: track_uploads.clone(),
         }),
     ]) {
         Ok(modules) => modules,

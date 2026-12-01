@@ -15,20 +15,20 @@ same MariaDB schema, same commands, same datasets. the music dashboard is intent
 | reaction roles and `/rr` | ported |
 | nicknames and `/nick` | ported |
 | Google Drive module | ported |
-| `/add` (track, funny_image) and `/funny_image` | ported |
+| `/add funny_image` and `/funny_image` | ported |
 | log forwarding to `channels.logs`, owner metadata | ported |
 | voice playback | intentionally not ported |
 
 ported commands: `/level`, `/rr` (create/list/delete/add/remove), `/nick`
-(clear_all/cringe_me/cringe_user/cringe_all/niglet), `/add` (track/funny_image) and
-`/funny_image`. the level system needs
+(clear_all/cringe_me/cringe_user/cringe_all/niglet), `/add funny_image` and `/funny_image`. the level system needs
 `channels.scoreboard` configured and distinct from `channels.music`; it tracks message XP, voice
 minutes and maintains the leaderboard message. `/rr create` is an interactive wizard
 (buttons, role/string selects, modals) whose component ids expire with the session.
 
 **warning:** registration overwrites the application's command list. this build registers the
-same five roots as the TypeScript bot (`/add`, `/funny_image`, `/level`, `/nick`, `/rr`), so an
-application used by both bots is fine, but any command added there by hand is removed.
+same five roots as the TypeScript bot (`/add`, `/funny_image`, `/level`, `/nick`, `/rr`), minus
+the removed `/add track` subcommand, so an application used by both bots is fine; anything else
+registered on that application is removed.
 see [docs/architecture.md](docs/architecture.md) for the layout and the porting map.
 
 ## prerequisites
@@ -40,8 +40,6 @@ see [docs/architecture.md](docs/architecture.md) for the layout and the porting 
   `%LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_*\mingw64\bin`
   on `PATH`.
 - MariaDB 10.11+ (same schema as the TypeScript bot).
-- `yt-dlp` and `ffmpeg` on `PATH` for `/add track` (`YTDLP_PATH` / `FFMPEG_PATH` override the
-  executable). the TypeScript bot shipped a static ffmpeg; this build uses the system one.
 - Google OAuth credentials with Drive access (client id, secret, refresh token). Drive uploads
   and voice playback use the configured subfolders.
 

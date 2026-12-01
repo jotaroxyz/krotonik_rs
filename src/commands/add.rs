@@ -18,11 +18,10 @@ use serenity::all::{
 use serenity::client::Context;
 use unicode_normalization::UnicodeNormalization;
 
-use super::{Command, option_attachment, option_string};
+use super::{Command, option_attachment};
 use crate::app::App;
 use crate::logger::root;
 use crate::modules::google::{FOLDER_ID, Google, PublicationError};
-use crate::modules::track_upload::{Outcome, TrackUploads};
 use crate::storage::{self, Key, Value};
 
 const IMAGE_LIMIT: u64 = 25 * 1024 * 1024;
@@ -55,22 +54,12 @@ static SELECTION: LazyLock<Mutex<Selection>> = LazyLock::new(|| {
 pub fn command() -> Command {
     Command::new("add", "Add media to the pool")
         .dm_permission(false)
-        .subcommands(vec![track(), funny_upload()])
+        .subcommands(vec![funny_upload()])
 }
 
 pub fn funny_image() -> Command {
     Command::new("funny_image", "see what happens")
         .run(|ctx, app, interaction| Box::pin(funny_send(ctx, app, interaction)))
-}
-
-fn track() -> Command {
-    Command::new("track", "add a YouTube audio track to the music pool")
-        .dm_permission(false)
-        .options(vec![
-            CreateCommandOption::new(CommandOptionType::String, "url", "YouTube video URL")
-                .required(true),
-        ])
-        .run(|ctx, app, interaction| Box::pin(track_upload(ctx, app, interaction)))
 }
 
 fn funny_upload() -> Command {
@@ -138,68 +127,6 @@ async fn edit(ctx: &Context, interaction: &CommandInteraction, content: impl Int
                 .allowed_mentions(serenity::all::CreateAllowedMentions::new()),
         )
         .await;
-}
-
-async fn track_upload(ctx: Context, app: Arc<App>, interaction: CommandInteraction) -> Result<()> {
-    defer(&ctx, &interaction).await;
-    let Some(guild_id) = interaction.guild_id else {
-        edit(&ctx, &interaction, "use this command in the server").await;
-        return Ok(());
-    };
-    let roles = map_dataset(Key::Roles).await?;
-    let role = roles.get("add_track_command");
-    if role.is_none_or(|role| role.is_empty() || !role.bytes().all(|byte| byte.is_ascii_digit())) {
-        edit(&ctx, &interaction, "track upload role is not configured").await;
-        return Ok(());
-    }
-    if !has_upload_role(&ctx, guild_id, interaction.user.id, role).await {
-        edit(&ctx, &interaction, "nie masz permisji elo").await;
-        return Ok(());
-    }
-    let google_settings = map_dataset(Key::Google).await?;
-    let folder = google_settings.get("audio").cloned().unwrap_or_default();
-    if folder.trim().is_empty() || folder == FOLDER_ID {
-        edit(&ctx, &interaction, "audio subfolder is not configured").await;
-        return Ok(());
-    }
-    let Some(url) = option_string(&interaction, "url") else {
-        edit(&ctx, &interaction, "provide an HTTPS YouTube video URL").await;
-        return Ok(());
-    };
-
-    let (Some(uploads), Some(google)) = (
-        app.service::<TrackUploads>().await,
-        app.service::<Google>().await,
-    ) else {
-        edit(&ctx, &interaction, "couldn't start track upload; try later").await;
-        return Ok(());
-    };
-
-    match uploads.upload(&google, url, &folder).await {
-        Ok((id, name)) => {
-            edit(
-                &ctx,
-                &interaction,
-                format!("saved {name} to the pool (file ID: {id})."),
-            )
-            .await;
-        }
-        Err(error) => {
-            root().scope("add track").error(format!(
-                "Track upload failed ({:?}): {}",
-                error.outcome, error.cause
-            ));
-            let content = match error.outcome {
-                Outcome::Ambiguous => {
-                    "track saved; upload could not be confirmed. check the pool before uploading again"
-                        .to_string()
-                }
-                Outcome::NotUploaded => error.to_string(),
-            };
-            edit(&ctx, &interaction, content).await;
-        }
-    }
-    Ok(())
 }
 
 fn is_image(name: &str) -> bool {
