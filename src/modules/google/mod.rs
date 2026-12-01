@@ -105,7 +105,7 @@ struct Snapshot {
 }
 
 /// Upload failure after the file exists: the caller must report the orphan rather than retry.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PublicationError {
     pub file_id: String,
     pub cause: String,

@@ -4,6 +4,7 @@
 //! `src/handlers/commands.ts`: containers hold subcommands, leaves hold a handler, and each
 //! command is registered with Discord globally or in `GUILD_ID`.
 
+pub mod add;
 pub mod dispatch;
 pub mod level;
 pub mod nicknames;
@@ -265,6 +266,18 @@ pub fn option_channel(
         CommandDataOptionValue::Channel(channel) => Some(channel),
         _ => None,
     }
+}
+
+/// Resolved attachment for an attachment option.
+pub fn option_attachment<'a>(
+    interaction: &'a CommandInteraction,
+    name: &str,
+) -> Option<&'a serenity::all::Attachment> {
+    let id = match &find_option(interaction, name)?.value {
+        CommandDataOptionValue::Attachment(id) => *id,
+        _ => return None,
+    };
+    interaction.data.resolved.attachments.get(&id)
 }
 
 pub fn option_user(interaction: &CommandInteraction, name: &str) -> Option<serenity::all::UserId> {

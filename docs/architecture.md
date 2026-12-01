@@ -32,12 +32,15 @@ Rust types replace the dynamic layers; where a constraint was runtime-only in Ty
 | `src/commands/reaction_roles.rs` | `src/commands/reaction_roles.ts` | `/rr create/list/delete/add/remove` |
 | `src/commands/nicknames.rs` | `src/commands/cringe_nicknamer.ts` | `/nick` renames and the nickname generator |
 | `src/modules/google/mod.rs` | `src/modules/google/index.ts` | Drive REST client, snapshot scan, media, uploads, trash guard |
+| `src/modules/track_upload/mod.rs` | `src/utils/trackUpload.ts` | yt-dlp/ffmpeg download, size checks, mkv mux, upload |
+| `src/commands/add.rs` | `src/commands/add_track.ts`, `src/commands/funny.ts` | `/add track`, `/add funny_image`, `/funny_image` |
 
 serenity's `EventHandler` is a single struct rather than one listener per event, so
 `src/events/*` becomes methods on `client::Handler`. modules that need gateway events (reaction
 roles) receive them from that struct, not by registering listeners themselves.
 
-not implemented yet: `src/modules/voice/`, track upload and the `add`/`funny_image` commands.
+not implemented yet: `src/modules/voice/`. the audio migration helper (`src/utils/migrateAudio.ts`)
+is intentionally dropped.
 
 ## google drive
 
@@ -55,6 +58,19 @@ a byte bound. a generated crate adds API churn without helping those.
   trashing.
 - media downloads hand out chunks; a chunk already in flight is not cancelled on shutdown, the
   next request is.
+
+## track upload and images
+
+- `yt-dlp` and `ffmpeg` come from `PATH` (env overrides). track downloads keep the original
+  fixed argument list, file/temp byte bounds, 10 minute deadline, metadata extraction into
+  matroska tags, artwork conversion, and a one-frame decode check before upload.
+- cancellation kills the direct child process (plus a Windows process-tree kill); the temporary
+  directory is removed afterwards.
+- image uploads keep the per-folder filename reservation, so concurrent uploads cannot collide;
+  a failed create releases the name, an ambiguous outcome keeps it. discovery refresh runs two
+  sequential scans so the new file is visible even if a scan was already in flight.
+- `/funny_image` keeps the server-grouped pool (`name`, `name2`, `name3` are one group), the
+  no-repeat bag and the two-transfer concurrency bound.
 
 ## commands
 
