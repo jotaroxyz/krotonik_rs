@@ -3,25 +3,13 @@
 //! Direct port of `src/modules/reaction_roles/emoji.ts`. Custom emoji ids are 17-20 digits,
 //! matching Discord's `discord.js` regex.
 
+use serenity::all::ReactionType;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedEmoji {
     pub name: String,
     pub id: Option<String>,
     pub animated: bool,
-}
-
-impl std::fmt::Display for ParsedEmoji {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.id {
-            Some(id) => write!(
-                f,
-                "<{}:{}:{id}>",
-                if self.animated { "a" } else { "" },
-                self.name
-            ),
-            None => f.write_str(&self.name),
-        }
-    }
 }
 
 impl ParsedEmoji {
@@ -45,7 +33,7 @@ pub fn parse_emoji(value: &str) -> ParsedEmoji {
         })
         && let Some((name, id)) = inner.split_once(':')
         && is_name(name)
-        && is_id(id)
+        && crate::discord::is_snowflake(id)
     {
         return ParsedEmoji {
             name: name.to_string(),
@@ -60,26 +48,16 @@ pub fn parse_emoji(value: &str) -> ParsedEmoji {
     }
 }
 
-pub fn is_custom_emoji(value: &str) -> bool {
-    parse_emoji(value).id.is_some()
-}
-
-pub fn get_custom_emoji_id(value: &str) -> Option<String> {
-    parse_emoji(value).id
-}
-
-pub fn get_custom_emoji_name(value: &str) -> Option<String> {
-    parse_emoji(value).id.map(|_| parse_emoji(value).name)
-}
-
-pub fn is_animated_emoji(value: &str) -> bool {
-    value.starts_with("<a:")
-}
-
-pub fn create_reaction_key(emoji: &ParsedEmoji) -> String {
-    match &emoji.id {
-        Some(id) => format!("{}:{id}", emoji.name),
-        None => emoji.name.clone(),
+/// Renders a reaction back into `<a:name:id>` or unicode form.
+pub fn reaction_string(emoji: &ReactionType) -> String {
+    match emoji {
+        ReactionType::Unicode(value) => value.clone(),
+        ReactionType::Custom { animated, id, name } => format!(
+            "<{}:{}:{id}>",
+            if *animated { "a" } else { "" },
+            name.clone().unwrap_or_default()
+        ),
+        _ => String::new(),
     }
 }
 
@@ -94,13 +72,10 @@ fn is_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn is_id(id: &str) -> bool {
-    (17..=20).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serenity::all::EmojiId;
 
     #[test]
     fn parses_custom_and_unicode_emojis() {
@@ -144,18 +119,19 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_strings_and_keys() {
+    fn reaction_string_round_trips_parsed_emojis() {
         let custom = parse_emoji("<a:spin:123456789012345678>");
-        assert_eq!(custom.to_string(), "<a:spin:123456789012345678>");
-        assert_eq!(create_reaction_key(&custom), "spin:123456789012345678");
-        assert_eq!(create_reaction_key(&parse_emoji("😭")), "😭");
         assert_eq!(
-            get_custom_emoji_id("<:kek:123456789012345678>").as_deref(),
-            Some("123456789012345678")
+            reaction_string(&ReactionType::Custom {
+                animated: custom.animated,
+                id: EmojiId::new(custom.id.as_deref().unwrap_or_default().parse().unwrap()),
+                name: Some(custom.name.clone()),
+            }),
+            "<a:spin:123456789012345678>"
         );
         assert_eq!(
-            get_custom_emoji_name("<:kek:123456789012345678>").as_deref(),
-            Some("kek")
+            reaction_string(&ReactionType::Unicode(parse_emoji("😭").name)),
+            "😭"
         );
     }
 }

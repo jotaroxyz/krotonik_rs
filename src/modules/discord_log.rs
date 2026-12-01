@@ -12,7 +12,7 @@ use serenity::async_trait;
 
 use super::{BotContext, Module};
 use crate::logger::{self, root};
-use crate::storage::{self, Key, Value};
+use crate::storage::{self, Key};
 
 pub struct LoggerModule;
 
@@ -36,10 +36,7 @@ impl Module for LoggerModule {
 
     async fn initialize(&self, ctx: &BotContext) -> Result<()> {
         let diagnostic = root().scope("logger");
-        let channels = match storage::get(Key::Channels).await? {
-            Some(Value::Map(channels)) => channels,
-            _ => Default::default(),
-        };
+        let channels = storage::map(Key::Channels).await?;
         let Some(logs) = channels.get("logs").cloned() else {
             diagnostic.warn("No valid channels.logs configured; Discord logging disabled");
             logger::disable_log_sink();
@@ -50,7 +47,7 @@ impl Module for LoggerModule {
             logger::disable_log_sink();
             return Ok(());
         }
-        if !(17..=20).contains(&logs.len()) || !logs.bytes().all(|byte| byte.is_ascii_digit()) {
+        if !crate::discord::is_snowflake(&logs) {
             diagnostic.warn("No valid channels.logs configured; Discord logging disabled");
             logger::disable_log_sink();
             return Ok(());

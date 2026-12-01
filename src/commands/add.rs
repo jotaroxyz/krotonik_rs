@@ -1,6 +1,6 @@
-//! `/add` (track, funny_image) and `/funny_image`.
+//! `/add funny_image` and `/funny_image`.
 //!
-//! Port of `src/commands/add_track.ts` and `src/commands/funny.ts`. Image uploads keep the
+//! Port of `src/commands/funny.ts`. Image uploads keep the
 //! filename reservation logic so concurrent uploads cannot pick the same pool name, and the
 //! random picker keeps a per-pool bag so consecutive picks are not the same image group.
 
@@ -20,9 +20,10 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::{Command, option_attachment};
 use crate::app::App;
+use crate::discord;
 use crate::logger::root;
 use crate::modules::google::{FOLDER_ID, Google, PublicationError};
-use crate::storage::{self, Key, Value};
+use crate::storage::{self, Key};
 
 const IMAGE_LIMIT: u64 = 25 * 1024 * 1024;
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(60);
@@ -71,13 +72,6 @@ fn funny_upload() -> Command {
         .run(|ctx, app, interaction| Box::pin(funny_upload_execute(ctx, app, interaction)))
 }
 
-async fn map_dataset(key: Key) -> Result<IndexMap<String, String>> {
-    match storage::get(key).await? {
-        Some(Value::Map(map)) => Ok(map),
-        _ => Ok(IndexMap::new()),
-    }
-}
-
 async fn member_roles(ctx: &Context, guild_id: GuildId, user_id: UserId) -> Option<Vec<String>> {
     if let Some(member) = ctx
         .cache
@@ -112,21 +106,6 @@ async fn has_upload_role(
     member_roles(ctx, guild_id, user_id)
         .await
         .is_some_and(|roles| roles.iter().any(|owned| owned == role))
-}
-
-async fn defer(ctx: &Context, interaction: &CommandInteraction) {
-    let _ = interaction.defer_ephemeral(&ctx.http).await;
-}
-
-async fn edit(ctx: &Context, interaction: &CommandInteraction, content: impl Into<String>) {
-    let _ = interaction
-        .edit_response(
-            &ctx.http,
-            EditInteractionResponse::new()
-                .content(content)
-                .allowed_mentions(serenity::all::CreateAllowedMentions::new()),
-        )
-        .await;
 }
 
 fn is_image(name: &str) -> bool {
@@ -284,10 +263,10 @@ async fn funny_upload_execute(
     let Some(guild_id) = interaction.guild_id else {
         return Ok(());
     };
-    defer(&ctx, &interaction).await;
+    discord::defer_ephemeral(&ctx, &interaction).await;
     if ACTIVE_MEDIA.fetch_add(1, Ordering::SeqCst) >= MAX_ACTIVE_MEDIA {
         ACTIVE_MEDIA.fetch_sub(1, Ordering::SeqCst);
-        edit(&ctx, &interaction, "image transfers busy; try later").await;
+        discord::edit_response(&ctx, &interaction, "image transfers busy; try later").await;
         return Ok(());
     }
 
@@ -297,7 +276,7 @@ async fn funny_upload_execute(
         root()
             .scope("add funny_image")
             .error(format!("Failed to upload funny image: {error:#}"));
-        edit(
+        discord::edit_response(
             &ctx,
             &interaction,
             "couldn't confirm upload (transfer failed or image too large). check the pool before uploading again.",
@@ -313,9 +292,9 @@ async fn upload_funny_image(
     interaction: &CommandInteraction,
     guild_id: GuildId,
 ) -> Result<()> {
-    let roles = map_dataset(Key::Roles).await?;
+    let roles = storage::map(Key::Roles).await?;
     if roles.is_empty() {
-        edit(ctx, interaction, "upload role is not configured").await;
+        discord::edit_response(ctx, interaction, "upload role is not configured").await;
         return Ok(());
     }
     if !has_upload_role(
@@ -326,15 +305,15 @@ async fn upload_funny_image(
     )
     .await
     {
-        edit(ctx, interaction, "nie masz permisji elo").await;
+        discord::edit_response(ctx, interaction, "nie masz permisji elo").await;
         return Ok(());
     }
     let Some(attachment) = option_attachment(interaction, "image") else {
-        edit(ctx, interaction, "no attachment found").await;
+        discord::edit_response(ctx, interaction, "no attachment found").await;
         return Ok(());
     };
     if !is_image(&attachment.filename) {
-        edit(
+        discord::edit_response(
             ctx,
             interaction,
             "supported images: JPG, JPEG, PNG, GIF, WebP",
@@ -346,20 +325,21 @@ async fn upload_funny_image(
     let buffer = match read_attachment(attachment, IMAGE_LIMIT).await {
         Ok(buffer) => buffer,
         Err(error) => {
-            edit(ctx, interaction, format!("couldn't read image: {error}")).await;
+            discord::edit_response(ctx, interaction, &format!("couldn't read image: {error}"))
+                .await;
             return Ok(());
         }
     };
 
     let (Some(google), folder_id) = (
         app.service::<Google>().await,
-        map_dataset(Key::Google)
+        storage::map(Key::Google)
             .await?
             .get("funny")
             .cloned()
             .unwrap_or_else(|| FOLDER_ID.to_string()),
     ) else {
-        edit(ctx, interaction, "couldn't start upload; try later").await;
+        discord::edit_response(ctx, interaction, "couldn't start upload; try later").await;
         return Ok(());
     };
     let folder = if folder_id.trim().is_empty() {
@@ -387,16 +367,21 @@ async fn upload_funny_image(
                 confirm_reservation(&folder, &filename, id);
             }
             refresh_after(google);
-            edit(ctx, interaction, format!("saved `{filename}` to the pool.")).await;
+            discord::edit_response(
+                ctx,
+                interaction,
+                &format!("saved `{filename}` to the pool."),
+            )
+            .await;
         }
         Err(error) => {
             if let Some(publication) = error.downcast_ref::<PublicationError>() {
                 confirm_reservation(&folder, &filename, &publication.file_id);
                 refresh_after(google);
-                edit(
+                discord::edit_response(
                     ctx,
                     interaction,
-                    format!(
+                    &format!(
                         "uploaded `{filename}` (file ID: {}), but public sharing failed. the file is saved; do not upload it again.",
                         publication.file_id
                     ),
@@ -405,10 +390,10 @@ async fn upload_funny_image(
             } else {
                 // nothing was created: the reserved name is safe to reuse
                 release_reservation(&folder, &filename);
-                edit(
+                discord::edit_response(
                     ctx,
                     interaction,
-                    format!("couldn't upload `{filename}` (transfer failed or image too large)."),
+                    &format!("couldn't upload `{filename}` (transfer failed or image too large)."),
                 )
                 .await;
             }
@@ -441,7 +426,7 @@ fn image_group(name: &str) -> Option<(String, u64)> {
 }
 
 async fn image_groups(google: &Google) -> Result<(String, Vec<Vec<(String, String)>>)> {
-    let folder = map_dataset(Key::Google)
+    let folder = storage::map(Key::Google)
         .await?
         .get("funny")
         .cloned()
@@ -477,7 +462,7 @@ async fn funny_send(ctx: Context, app: Arc<App>, interaction: CommandInteraction
     }
     if ACTIVE_MEDIA.fetch_add(1, Ordering::SeqCst) >= MAX_ACTIVE_MEDIA {
         ACTIVE_MEDIA.fetch_sub(1, Ordering::SeqCst);
-        edit(&ctx, &interaction, "image transfers busy; try later").await;
+        discord::edit_response(&ctx, &interaction, "image transfers busy; try later").await;
         return Ok(());
     }
     let result = send_funny_image(&ctx, &app, &interaction).await;
@@ -486,7 +471,7 @@ async fn funny_send(ctx: Context, app: Arc<App>, interaction: CommandInteraction
         root()
             .scope("funny_image")
             .error(format!("Failed to send funny image: {error:#}"));
-        edit(
+        discord::edit_response(
             &ctx,
             &interaction,
             "couldn't send image (transfer failed or image too large)",
@@ -506,7 +491,7 @@ async fn send_funny_image(
     };
     let (_, groups) = image_groups(&google).await?;
     if groups.is_empty() {
-        edit(ctx, interaction, "no images in the pool").await;
+        discord::edit_response(ctx, interaction, "no images in the pool").await;
         return Ok(());
     }
     let ids: Vec<Vec<String>> = groups
@@ -538,7 +523,7 @@ async fn send_funny_image(
         } else {
             selection.remaining.clone()
         };
-        let mut rng = crate::commands::nicknames::Rng::new();
+        let mut rng = crate::rng::Rng::new();
         let pick = candidates[rng.below(candidates.len())].clone();
         if let Some(position) = selection.remaining.iter().position(|group| *group == pick) {
             selection.remaining.remove(position);

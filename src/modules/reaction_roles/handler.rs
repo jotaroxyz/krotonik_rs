@@ -8,17 +8,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use serenity::all::{GuildId, Member, Permissions, Reaction, ReactionType, RoleId, UserId};
+use serenity::all::{GuildId, Member, Permissions, Reaction, RoleId, UserId};
 use serenity::cache::Cache;
 use serenity::http::Http;
 use tokio::sync::mpsc;
 
-use super::emoji::parse_emoji;
+use super::emoji::{parse_emoji, reaction_string};
 use crate::logger::root;
 use crate::modules::{BotContext, GatewayEvents, Module};
 use crate::storage::{self, Key, ReactionRoleMessage, Value};
 
-const DEADLINE: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(30);
 
 type QueueKey = (GuildId, UserId);
@@ -165,7 +164,7 @@ impl Inner {
         let Some(http) = self.http() else {
             return false;
         };
-        tokio::time::timeout(DEADLINE, http.get_user(user_id))
+        tokio::time::timeout(crate::discord::REST_DEADLINE, http.get_user(user_id))
             .await
             .ok()
             .and_then(Result::ok)
@@ -191,7 +190,7 @@ impl Inner {
         let Some(config) = find_config(&configs, &message_id, &guild_key) else {
             return Ok(());
         };
-        let reacted = parse_emoji(&reaction_emoji_string(&reaction.emoji));
+        let reacted = parse_emoji(&reaction_string(&reaction.emoji));
         let Some(entry) = config
             .entries
             .iter()
@@ -267,9 +266,12 @@ impl Inner {
         let http = self
             .http()
             .ok_or_else(|| anyhow::anyhow!("reaction-roles is not initialized"))?;
-        let member = tokio::time::timeout(DEADLINE, guild_id.member(&http, user_id))
-            .await
-            .map_err(|_| anyhow::anyhow!("member lookup timed out"))??;
+        let member = tokio::time::timeout(
+            crate::discord::REST_DEADLINE,
+            guild_id.member(&http, user_id),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("member lookup timed out"))??;
         Ok(member)
     }
 
@@ -320,18 +322,6 @@ fn find_config<'a>(
     configs
         .iter()
         .find(|config| config.message_id == message_id && config.guild_id == guild_id)
-}
-
-fn reaction_emoji_string(emoji: &ReactionType) -> String {
-    match emoji {
-        ReactionType::Unicode(value) => value.clone(),
-        ReactionType::Custom { animated, id, name } => format!(
-            "<{}:{}:{id}>",
-            if *animated { "a" } else { "" },
-            name.clone().unwrap_or_default()
-        ),
-        _ => String::new(),
-    }
 }
 
 #[serenity::async_trait]
@@ -386,6 +376,7 @@ impl Module for ReactionRolesModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serenity::all::ReactionType;
 
     #[test]
     fn finds_configuration_by_message_and_guild() {
@@ -408,12 +399,9 @@ mod tests {
 
     #[test]
     fn emoji_strings_round_trip() {
+        assert_eq!(reaction_string(&ReactionType::Unicode("😭".into())), "😭");
         assert_eq!(
-            reaction_emoji_string(&ReactionType::Unicode("😭".into())),
-            "😭"
-        );
-        assert_eq!(
-            reaction_emoji_string(&ReactionType::Custom {
+            reaction_string(&ReactionType::Custom {
                 animated: true,
                 id: serenity::all::EmojiId::new(123456789012345678),
                 name: Some("spin".into()),

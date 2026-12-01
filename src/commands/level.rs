@@ -3,13 +3,14 @@ use std::sync::Arc;
 use anyhow::Result;
 use chrono::Local;
 use serenity::all::{
-    CommandInteraction, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter,
-    CreateInteractionResponse, CreateInteractionResponseMessage,
+    CommandInteraction, CreateAllowedMentions, CreateEmbed, CreateInteractionResponse,
+    CreateInteractionResponseMessage,
 };
 use serenity::client::Context;
 
-use super::{Command, dispatch};
+use super::Command;
 use crate::app::App;
+use crate::discord;
 use crate::modules::level_system::service::LevelSystem;
 use crate::modules::level_system::state::{activity_footer, bounded};
 
@@ -25,7 +26,7 @@ async fn execute(ctx: Context, app: Arc<App>, interaction: CommandInteraction) -
         None => None,
     };
     let Some(profile) = profile else {
-        dispatch::reply_ephemeral(
+        discord::reply_ephemeral(
             &ctx,
             &interaction,
             "Activity profile is unavailable in this server.",
@@ -47,11 +48,7 @@ async fn execute(ctx: Context, app: Arc<App>, interaction: CommandInteraction) -
     if let Some(rank) = profile.voice_rank {
         embed = embed.field("Voice rank", format!("#{rank}"), true);
     }
-    let mut footer = CreateEmbedFooter::new(activity_footer(Local::now()));
-    if let Some(icon) = crate::config::owner_icon() {
-        footer = footer.icon_url(icon);
-    }
-    embed = embed.footer(footer);
+    embed = embed.footer(discord::owner_footer(activity_footer(Local::now())));
 
     interaction
         .create_response(

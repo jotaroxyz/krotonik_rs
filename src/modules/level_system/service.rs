@@ -13,9 +13,9 @@ use anyhow::{Result, anyhow, bail};
 use chrono::Local;
 use num_bigint::BigUint;
 use serenity::all::{
-    Channel, ChannelId, ChannelType, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter,
-    CreateMessage, EditMessage, EmojiId, GuildChannel, GuildId, Message, MessageId, Permissions,
-    ReactionType, UserId, VoiceState,
+    Channel, ChannelId, ChannelType, CreateAllowedMentions, CreateEmbed, CreateMessage,
+    EditMessage, EmojiId, GuildChannel, GuildId, Message, MessageId, Permissions, ReactionType,
+    UserId, VoiceState,
 };
 use serenity::cache::Cache;
 use serenity::http::{Http, HttpError};
@@ -25,11 +25,11 @@ use tokio::task::JoinHandle;
 use super::state::{
     ActivityTotals, LevelProfile, activity_footer, load_data, render_scoreboard, valid_id,
 };
+use crate::discord;
 use crate::logger::root;
 use crate::modules::{BotContext, GatewayEvents, Module};
 use crate::storage::{self, Key, LevelTotals, Value};
 
-const DEADLINE: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_secs(60);
 const NOTIFICATION_QUEUE: usize = 16;
 const LEVEL_UP_EMOJI: u64 = 1_569_464_706_471_821_383;
@@ -133,10 +133,7 @@ impl LevelSystem {
         let _ = self.cache.set(ctx.cache.clone());
         let _ = self.bot_id.set(ctx.cache.current_user().id);
 
-        let channels = match storage::get(Key::Channels).await? {
-            Some(Value::Map(channels)) => channels,
-            _ => indexmap::IndexMap::new(),
-        };
+        let channels = storage::map(Key::Channels).await?;
         let scoreboard = channels.get("scoreboard").cloned().unwrap_or_default();
         if !valid_id(&scoreboard) {
             bail!("channels.scoreboard must be configured");
@@ -148,9 +145,12 @@ impl LevelSystem {
             .parse::<u64>()
             .map_err(|_| anyhow!("channels.scoreboard must be a snowflake"))?;
 
-        let channel = tokio::time::timeout(DEADLINE, ChannelId::new(channel_id).to_channel(&http))
-            .await
-            .map_err(|_| anyhow!("channels.scoreboard lookup timed out"))??;
+        let channel = tokio::time::timeout(
+            discord::REST_DEADLINE,
+            ChannelId::new(channel_id).to_channel(&http),
+        )
+        .await
+        .map_err(|_| anyhow!("channels.scoreboard lookup timed out"))??;
         let Channel::Guild(channel) = channel else {
             bail!("channels.scoreboard must be a guild text channel");
         };
@@ -222,9 +222,12 @@ impl LevelSystem {
         };
         let member = match cached_member {
             Some(member) => member,
-            None => tokio::time::timeout(DEADLINE, channel.guild_id.member(&ctx.http, bot_id))
-                .await
-                .map_err(|_| anyhow!("member lookup timed out"))??,
+            None => tokio::time::timeout(
+                discord::REST_DEADLINE,
+                channel.guild_id.member(&ctx.http, bot_id),
+            )
+            .await
+            .map_err(|_| anyhow!("member lookup timed out"))??,
         };
         let permissions = {
             let Some(guild) = ctx.cache.guild(channel.guild_id) else {
@@ -349,7 +352,7 @@ impl LevelSystem {
                 .parse::<u64>()
                 .map_err(|_| anyhow!("level_system.messageId is not a snowflake"))?;
             let fetched = tokio::time::timeout(
-                DEADLINE,
+                discord::REST_DEADLINE,
                 destination.message(&http, MessageId::new(message_id)),
             )
             .await;
@@ -362,7 +365,7 @@ impl LevelSystem {
                         bail!("Canonical scoreboard message is not owned by this bot");
                     }
                     tokio::time::timeout(
-                        DEADLINE,
+                        discord::REST_DEADLINE,
                         message.edit(&http, EditMessage::new().content("").embed(embed)),
                     )
                     .await
@@ -393,7 +396,7 @@ impl LevelSystem {
         }
 
         let sent = tokio::time::timeout(
-            DEADLINE,
+            discord::REST_DEADLINE,
             destination.send_message(
                 &http,
                 CreateMessage::new()
@@ -508,7 +511,12 @@ impl LevelSystem {
             id: EmojiId::new(LEVEL_UP_EMOJI),
             name: Some("level_up".into()),
         };
-        match tokio::time::timeout(DEADLINE, notification.message.react(&http, emoji)).await {
+        match tokio::time::timeout(
+            discord::REST_DEADLINE,
+            notification.message.react(&http, emoji),
+        )
+        .await
+        {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 if !self.stopped() {
@@ -528,7 +536,7 @@ impl LevelSystem {
 
         let text = format!("You leveled up to level {}!", notification.level);
         let dm = tokio::time::timeout(
-            DEADLINE,
+            discord::REST_DEADLINE,
             notification.message.author.create_dm_channel(&http),
         )
         .await;
@@ -541,7 +549,7 @@ impl LevelSystem {
             return;
         };
         match tokio::time::timeout(
-            DEADLINE,
+            discord::REST_DEADLINE,
             dm.id
                 .send_message(&http, CreateMessage::new().content(text)),
         )
@@ -643,7 +651,8 @@ impl LevelSystem {
             self.lock().resolving.remove(&user_id);
             return;
         };
-        let fetched = tokio::time::timeout(DEADLINE, guild.member(&http, user_id)).await;
+        let fetched =
+            tokio::time::timeout(discord::REST_DEADLINE, guild.member(&http, user_id)).await;
         let still_present = cache
             .guild(guild)
             .and_then(|cached| {
@@ -759,7 +768,7 @@ fn scoreboard_embed(totals: &BTreeMap<String, LevelTotals>) -> CreateEmbed {
         .title("Leaderboard")
         .field(xp.0, xp.1, false)
         .field(voice.0, voice.1, false)
-        .footer(CreateEmbedFooter::new(activity_footer(Local::now())))
+        .footer(discord::owner_footer(activity_footer(Local::now())))
 }
 
 fn is_unknown_message(error: &serenity::Error) -> bool {

@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use serenity::all::{
     CommandDataOption, CommandDataOptionValue, CommandInteraction, CreateAutocompleteResponse,
-    CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
-    GuildId, Permissions, UserId,
+    CreateInteractionResponse, GuildId, Permissions, UserId,
 };
 use serenity::client::Context;
 
@@ -163,7 +162,7 @@ pub async fn handle(app: Arc<App>, ctx: Context, interaction: CommandInteraction
             format!("Error executing command {}", interaction.data.name),
             &error,
         );
-        reply_ephemeral(
+        crate::discord::reply_ephemeral(
             &ctx,
             &interaction,
             "There was an error executing this command!",
@@ -193,7 +192,7 @@ async fn dispatch(app: &Arc<App>, ctx: &Context, interaction: &CommandInteractio
 
     let actor = actor_of(ctx, interaction);
     if let Some(message) = denial(&actor, routed.root, routed.leaf) {
-        reply_ephemeral(ctx, interaction, message).await;
+        crate::discord::reply_ephemeral(ctx, interaction, message).await;
         return Ok(());
     }
 
@@ -204,7 +203,7 @@ async fn dispatch(app: &Arc<App>, ctx: &Context, interaction: &CommandInteractio
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .check(&key, Instant::now());
     if let Some(remaining) = remaining {
-        reply_ephemeral(
+        crate::discord::reply_ephemeral(
             ctx,
             interaction,
             &format!(
@@ -262,30 +261,6 @@ async fn respond_no_choices(ctx: &Context, interaction: &CommandInteraction) {
             ),
         )
         .await;
-}
-
-/// Ephemeral reply that falls back to a follow-up when the interaction is already acknowledged.
-pub async fn reply_ephemeral(ctx: &Context, interaction: &CommandInteraction, content: &str) {
-    let response = interaction
-        .create_response(
-            &ctx.http,
-            CreateInteractionResponse::Message(
-                CreateInteractionResponseMessage::new()
-                    .content(content)
-                    .ephemeral(true),
-            ),
-        )
-        .await;
-    if response.is_err() {
-        let _ = interaction
-            .create_followup(
-                &ctx.http,
-                CreateInteractionResponseFollowup::new()
-                    .content(content)
-                    .ephemeral(true),
-            )
-            .await;
-    }
 }
 
 #[cfg(test)]

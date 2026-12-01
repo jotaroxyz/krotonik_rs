@@ -2,6 +2,8 @@ pub mod app;
 pub mod client;
 pub mod commands;
 pub mod config;
+pub mod discord;
 pub mod logger;
 pub mod modules;
+pub mod rng;
 pub mod storage;
