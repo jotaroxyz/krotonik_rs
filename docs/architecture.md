@@ -34,13 +34,14 @@ Rust types replace the dynamic layers; where a constraint was runtime-only in Ty
 | `src/modules/google/mod.rs` | `src/modules/google/index.ts` | Drive REST client, snapshot scan, media, uploads, trash guard |
 | `src/modules/track_upload/mod.rs` | `src/utils/trackUpload.ts` | yt-dlp/ffmpeg download, size checks, mkv mux, upload |
 | `src/commands/add.rs` | `src/commands/add_track.ts`, `src/commands/funny.ts` | `/add track`, `/add funny_image`, `/funny_image` |
+| `src/modules/discord_log.rs` | `src/modules/logger/index.ts` | log forwarding to `channels.logs` |
 
 serenity's `EventHandler` is a single struct rather than one listener per event, so
 `src/events/*` becomes methods on `client::Handler`. modules that need gateway events (reaction
 roles) receive them from that struct, not by registering listeners themselves.
 
-not implemented yet: `src/modules/voice/`. the audio migration helper (`src/utils/migrateAudio.ts`)
-is intentionally dropped.
+not ported on purpose: `src/modules/voice/` (voice playback), the music dashboard and the audio
+migration helper (`src/utils/migrateAudio.ts`).
 
 ## google drive
 
@@ -71,6 +72,12 @@ a byte bound. a generated crate adds API churn without helping those.
   sequential scans so the new file is visible even if a scan was already in flight.
 - `/funny_image` keeps the server-grouped pool (`name`, `name2`, `name3` are one group), the
   no-repeat bag and the two-transfer concurrency bound.
+
+## owner metadata
+
+`OWNER_ID` is fetched on ready (and every six hours) into `config::owner_info()`, which the level
+and reaction-role embeds use for the footer credit and avatar icon. `GUILD_ID` is used to prefer
+the member nickname, matching `initializeOwnerInfo`.
 
 ## commands
 

@@ -137,6 +137,50 @@ pub fn owner_info() -> OwnerInfo {
         .unwrap_or_default()
 }
 
+pub fn owner_icon() -> Option<String> {
+    owner_info().avatar_url
+}
+
+/// Fetches display metadata for `OWNER_ID`; embeds use it for the footer credit.
+pub async fn initialize_owner_info(http: &serenity::http::Http) {
+    let logger = root().scope("config");
+    let Some(owner_id) = optional("OWNER_ID") else {
+        logger.warn("No OWNER_ID set in environment variables");
+        return;
+    };
+    let Ok(id) = owner_id.parse::<u64>() else {
+        logger.warn("OWNER_ID is not a snowflake");
+        return;
+    };
+    let user = match http.get_user(serenity::all::UserId::new(id)).await {
+        Ok(user) => user,
+        Err(error) => {
+            logger.error_with("Failed to fetch owner info", &error);
+            return;
+        }
+    };
+    let mut nickname = user.display_name().to_string();
+    if let Some(guild_id) = optional("GUILD_ID").and_then(|guild| guild.parse::<u64>().ok()) {
+        let guild_id = serenity::all::GuildId::new(guild_id);
+        match guild_id.member(http, serenity::all::UserId::new(id)).await {
+            Ok(member) => {
+                if let Some(nick) = member.nick {
+                    nickname = nick;
+                }
+            }
+            Err(error) => logger.warn_with("Could not resolve owner guild nickname", &error),
+        }
+    }
+    let avatar_url = user
+        .avatar_url()
+        .unwrap_or_else(|| user.default_avatar_url());
+    logger.info(format!("Owner info loaded: {nickname}, {avatar_url}"));
+    set_owner_info(OwnerInfo {
+        nickname: Some(nickname),
+        avatar_url: Some(avatar_url),
+    });
+}
+
 pub fn set_owner_info(next: OwnerInfo) {
     if let Ok(mut info) = OWNER
         .get_or_init(|| RwLock::new(OwnerInfo::default()))

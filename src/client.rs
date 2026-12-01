@@ -81,6 +81,15 @@ impl EventHandler for Handler {
         log.info(format!("Bot is ready! Logged in as {}", ready.user.tag()));
         log.info(format!("Serving {} guild(s)", ready.guilds.len()));
 
+        crate::config::initialize_owner_info(&ctx.http).await;
+        let refresh_http = ctx.http.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
+                crate::config::initialize_owner_info(&refresh_http).await;
+            }
+        });
+
         let bot = BotContext::new(self.app.clone(), ctx.http.clone(), ctx.cache.clone());
         if let Err(error) = self.app.modules.initialize(&bot, true).await {
             log.error_with("Failed to initialize post-ready modules", &error);

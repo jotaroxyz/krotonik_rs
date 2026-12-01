@@ -247,7 +247,11 @@ fn build_embed(state: &EmbedState, entries: &[ReactionRoleEntry]) -> CreateEmbed
     if !state.image_url.is_empty() {
         embed = embed.image(&state.image_url);
     }
-    embed.footer(CreateEmbedFooter::new(footer_text()))
+    let mut footer = CreateEmbedFooter::new(footer_text());
+    if let Some(icon) = crate::config::owner_icon() {
+        footer = footer.icon_url(icon);
+    }
+    embed.footer(footer)
 }
 
 fn validate_embed(state: &EmbedState, entries: &[ReactionRoleEntry]) -> Result<()> {

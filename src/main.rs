@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use krotonik::app::App;
 use krotonik::commands::{self, Commands};
+use krotonik::modules::discord_log::LoggerModule;
 use krotonik::modules::google::{Google, GoogleModule};
 use krotonik::modules::level_system::{LevelModule, LevelSystem};
 use krotonik::modules::reaction_roles::{ReactionRolesHandler, ReactionRolesModule};
@@ -51,6 +52,7 @@ async fn main() -> ExitCode {
         Arc::new(GoogleModule {
             service: google.clone(),
         }),
+        Arc::new(LoggerModule),
         Arc::new(LevelModule {
             service: level.clone(),
         }),

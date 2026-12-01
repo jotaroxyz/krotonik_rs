@@ -16,7 +16,8 @@ same MariaDB schema, same commands, same datasets. the music dashboard is intent
 | nicknames and `/nick` | ported |
 | Google Drive module | ported |
 | `/add` (track, funny_image) and `/funny_image` | ported |
-| voice playback (songbird, no dashboard) | pending |
+| log forwarding to `channels.logs`, owner metadata | ported |
+| voice playback | intentionally not ported |
 
 ported commands: `/level`, `/rr` (create/list/delete/add/remove), `/nick`
 (clear_all/cringe_me/cringe_user/cringe_all/niglet), `/add` (track/funny_image) and
@@ -25,9 +26,9 @@ ported commands: `/level`, `/rr` (create/list/delete/add/remove), `/nick`
 minutes and maintains the leaderboard message. `/rr create` is an interactive wizard
 (buttons, role/string selects, modals) whose component ids expire with the session.
 
-**warning:** registration overwrites the application's command list. running this build against
-an application that serves commands this build does not register removes them. use a separate
-application while the port is incomplete.
+**warning:** registration overwrites the application's command list. this build registers the
+same five roots as the TypeScript bot (`/add`, `/funny_image`, `/level`, `/nick`, `/rr`), so an
+application used by both bots is fine, but any command added there by hand is removed.
 see [docs/architecture.md](docs/architecture.md) for the layout and the porting map.
 
 ## prerequisites

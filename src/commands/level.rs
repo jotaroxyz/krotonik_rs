@@ -47,7 +47,11 @@ async fn execute(ctx: Context, app: Arc<App>, interaction: CommandInteraction) -
     if let Some(rank) = profile.voice_rank {
         embed = embed.field("Voice rank", format!("#{rank}"), true);
     }
-    embed = embed.footer(CreateEmbedFooter::new(activity_footer(Local::now())));
+    let mut footer = CreateEmbedFooter::new(activity_footer(Local::now()));
+    if let Some(icon) = crate::config::owner_icon() {
+        footer = footer.icon_url(icon);
+    }
+    embed = embed.footer(footer);
 
     interaction
         .create_response(
