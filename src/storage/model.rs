@@ -104,7 +104,7 @@ impl std::error::Error for InvalidData {}
 
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
-fn is_id(value: &str) -> bool {
+pub fn is_id(value: &str) -> bool {
     let mut bytes = value.bytes();
     let Some(first) = bytes.next() else {
         return false;
@@ -112,7 +112,7 @@ fn is_id(value: &str) -> bool {
     (b'1'..=b'9').contains(&first) && bytes.len() <= 19 && bytes.all(|byte| byte.is_ascii_digit())
 }
 
-fn is_decimal(value: &str) -> bool {
+pub fn is_decimal(value: &str) -> bool {
     value == "0"
         || (!value.is_empty()
             && value.as_bytes()[0].is_ascii_digit()

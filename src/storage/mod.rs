@@ -12,6 +12,7 @@ mod relational;
 pub use db::{DatabaseUrl, DatabaseUrlError, SslAccept, parse_database_url};
 pub use model::{
     InvalidData, Key, LevelSystemData, LevelTotals, ReactionRoleEntry, ReactionRoleMessage, Value,
+    is_decimal, is_id,
 };
 
 use std::fmt;
@@ -217,22 +218,6 @@ pub async fn close() {
     }
 }
 
-/// Fails fast before work that requires storage.
-pub async fn assert_storage_ready() -> Result<(), StorageError> {
-    let state = STATE.lock().await;
-    if state.closing {
-        return Err(StorageError::Unavailable);
-    }
-    if let Some(terminal) = state.terminal {
-        return Err(terminal);
-    }
-    state
-        .pool
-        .as_ref()
-        .map(|_| ())
-        .ok_or(StorageError::Unavailable)
-}
-
 async fn begin(
     pool: &MySqlPool,
     fallback: StorageError,
@@ -275,6 +260,14 @@ pub async fn get(key: Key) -> Result<Option<Value>, StorageError> {
             root().scope("storage").error(StorageError::Timeout);
             Err(StorageError::Timeout)
         }
+    }
+}
+
+/// Map-shaped datasets (`channels`, `roles`, `google`); empty when the key was never stored.
+pub async fn map(key: Key) -> Result<indexmap::IndexMap<String, String>, StorageError> {
+    match get(key).await? {
+        Some(Value::Map(map)) => Ok(map),
+        _ => Ok(indexmap::IndexMap::new()),
     }
 }
 

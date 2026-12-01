@@ -15,18 +15,11 @@ use crate::storage::{LevelSystemData, LevelTotals};
 
 /// Discord ids are non-zero digit strings of at most 20 digits.
 pub fn valid_id(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (b'1'..=b'9').contains(&first) && bytes.len() <= 19 && bytes.all(|byte| byte.is_ascii_digit())
+    crate::storage::is_id(value)
 }
 
 pub fn decimal(value: &str) -> Option<BigUint> {
-    if value == "0" {
-        return Some(BigUint::zero());
-    }
-    if value.is_empty() || value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
+    if !crate::storage::is_decimal(value) {
         return None;
     }
     value.parse().ok()

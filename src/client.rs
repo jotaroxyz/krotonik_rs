@@ -13,7 +13,7 @@ use crate::commands::{self, dispatch};
 use crate::config::{ActivityType, Status};
 use crate::logger::root;
 use crate::modules::BotContext;
-use crate::storage::{self, Key, Value};
+use crate::storage::{self, Key};
 
 /// Privileged intents (`GUILD_MEMBERS`, `MESSAGE_CONTENT`) must be enabled in the Discord
 /// developer portal. `GUILD_PRESENCES` is not requested: the TypeScript bot requested it but
@@ -212,9 +212,8 @@ async fn welcome(ctx: &Context, member: &Member) {
         .unwrap_or_else(|| member.user.name.clone());
     log.info(format!("New guild member: {name} ({})", member.user.id));
 
-    let channels = match storage::get(Key::Channels).await {
-        Ok(Some(Value::Map(channels))) => channels,
-        Ok(_) => return,
+    let channels = match storage::map(Key::Channels).await {
+        Ok(channels) => channels,
         Err(error) => {
             log.error_with("Failed to read channels for welcome message", error);
             return;
