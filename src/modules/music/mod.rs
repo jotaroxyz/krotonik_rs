@@ -25,9 +25,10 @@ use serenity::async_trait;
 use serenity::cache::Cache;
 use serenity::client::Context;
 use serenity::http::Http;
-use songbird::tracks::{PlayMode, TrackHandle};
+use songbird::tracks::{PlayMode, TrackHandle, TrackResult, TrackState};
 use songbird::{Call, Songbird};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
+use tokio::time::error::Elapsed;
 
 use self::dashboard::{QueueView, TrackView, View};
 use self::ytdlp::TrackInfo;
@@ -593,6 +594,25 @@ struct State {
     dirty: bool,
 }
 
+enum TrackPoll {
+    Observed(TrackState),
+    Finished,
+    TimedOut,
+}
+
+fn classify_track_poll(info: Result<TrackResult<TrackState>, Elapsed>) -> TrackPoll {
+    match info {
+        Ok(Ok(info)) if !info.playing.is_done() => TrackPoll::Observed(info),
+        Ok(_) => TrackPoll::Finished,
+        // a synchronous PCM read can block the mixer without ending playback
+        Err(_) => TrackPoll::TimedOut,
+    }
+}
+
+fn playback_stalled(paused: bool, without_progress: Duration) -> bool {
+    !paused && without_progress >= STALL_TIMEOUT
+}
+
 struct Player {
     http: Arc<Http>,
     cache: Arc<Cache>,
@@ -739,30 +759,29 @@ impl Player {
         };
         let handle = current.handle.clone();
         let info = tokio::time::timeout(TRACK_REQUEST_TIMEOUT, handle.get_info()).await;
-        match info {
-            Ok(Ok(info)) => {
+        match classify_track_poll(info) {
+            TrackPoll::Observed(info) => {
                 let position = info.position.as_secs();
-                let playing = matches!(info.playing, PlayMode::Play);
-                if position != self.state.position {
-                    self.state.position = position;
+                let paused = !matches!(info.playing, PlayMode::Play);
+                if position != self.state.position || paused {
                     self.progress_at = Instant::now();
                 }
-                if !playing != self.state.paused {
-                    self.state.paused = !playing;
-                    self.state.dirty = true;
-                }
-                if !playing {
-                    self.progress_at = Instant::now();
-                } else if self.progress_at.elapsed() >= STALL_TIMEOUT {
-                    self.restart_stalled();
+                self.state.position = position;
+                if paused != self.state.paused {
+                    self.state.paused = paused;
                     self.state.dirty = true;
                 }
             }
-            // the mixer dropped the track: finished, stopped or errored
-            _ => {
+            TrackPoll::TimedOut => {}
+            TrackPoll::Finished => {
                 self.end_current();
                 self.state.dirty = true;
+                return;
             }
+        }
+        if playback_stalled(self.state.paused, self.progress_at.elapsed()) {
+            self.restart_stalled();
+            self.state.dirty = true;
         }
     }
 
@@ -990,5 +1009,42 @@ impl Player {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use songbird::tracks::ControlError;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn elapsed_status_request_does_not_finish_playback() {
+        let info = tokio::time::timeout(Duration::from_millis(1), std::future::pending()).await;
+        assert!(matches!(classify_track_poll(info), TrackPoll::TimedOut));
+    }
+
+    #[test]
+    fn ended_track_and_finished_handle_are_terminal() {
+        let ended = TrackState {
+            playing: PlayMode::End,
+            ..TrackState::default()
+        };
+        assert!(matches!(
+            classify_track_poll(Ok(Ok(ended))),
+            TrackPoll::Finished
+        ));
+        assert!(matches!(
+            classify_track_poll(Ok(Err(ControlError::Finished))),
+            TrackPoll::Finished
+        ));
+    }
+
+    #[test]
+    fn watchdog_requires_unpaused_playback_and_30_seconds_without_progress() {
+        let before_stall = STALL_TIMEOUT - Duration::from_millis(1);
+        assert!(!playback_stalled(false, before_stall));
+        assert!(playback_stalled(false, STALL_TIMEOUT));
+        assert!(!playback_stalled(true, STALL_TIMEOUT));
     }
 }
