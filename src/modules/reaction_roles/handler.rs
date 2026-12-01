@@ -209,7 +209,11 @@ impl Inner {
         };
         let role_id = RoleId::new(role_raw);
 
-        let member = self.member(guild_id, user_id).await?;
+        // the gateway payload usually carries the member: skip a REST round trip.
+        let member = match reaction.member.as_ref() {
+            Some(member) if member.user.id == user_id => member.clone(),
+            _ => self.member(guild_id, user_id).await?,
+        };
         let Some(facts) = self.facts(guild_id, role_id) else {
             root().scope("reaction-roles").warn(format!(
                 "Reaction role not found: {role_id} (message {message_id})"
