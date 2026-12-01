@@ -1,20 +1,22 @@
 //! yt-dlp and ffmpeg plumbing: track metadata for the queue and the decoded audio stream.
 //!
-//! Playback is `yt-dlp <url> | ffmpeg -f f32le 48k stereo`, so one code path covers every
-//! YouTube format. Both binaries are expected on `PATH`.
+//! Playback is `yt-dlp <url> | ffmpeg -f f32le 48k stereo`. Both binaries must be on `PATH`.
 
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
+use serde_json::Value;
+use url::Url;
 
 use crate::logger::root;
 
-const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
+const AUDIO_FORMAT: &str = "bestaudio";
 
-/// A video the queue can play. `duration` and `thumbnail` are absent when yt-dlp has none.
+/// A track the queue can play. `duration` and `thumbnail` are optional.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackInfo {
     pub url: String,
@@ -30,50 +32,137 @@ struct Dump {
     thumbnail: Option<String>,
 }
 
-/// Only single YouTube videos are accepted: playlists and channel pages are not expanded.
-pub fn is_youtube_url(value: &str) -> bool {
-    let Ok(url) = url::Url::parse(value) else {
-        return false;
-    };
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
-    }
-    match url
-        .host_str()
-        .unwrap_or_default()
-        .trim_start_matches("www.")
-    {
-        "youtu.be" => single_segment(url.path().strip_prefix('/').unwrap_or_default()),
-        "youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtube-nocookie.com" => {
-            url.query_pairs()
-                .any(|(key, value)| key == "v" && !value.is_empty())
-                || ["/shorts/", "/live/", "/embed/"].iter().any(|prefix| {
-                    single_segment(url.path().strip_prefix(prefix).unwrap_or_default())
-                })
+#[derive(Debug, PartialEq, Eq)]
+enum Source {
+    Youtube(String),
+    SoundCloud(String),
+    Spotify(String),
+}
+
+impl Source {
+    fn parse(value: &str) -> Option<Self> {
+        let url = Url::parse(value).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+        {
+            return None;
         }
-        _ => false,
+        let path = url.path().strip_prefix('/')?;
+        let path = path.strip_suffix('/').unwrap_or(path);
+        match url.host_str()? {
+            "youtu.be" | "www.youtu.be" => video_url(path).map(Self::Youtube),
+            "youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "youtube-nocookie.com"
+            | "www.youtube-nocookie.com" => {
+                let mut parts = path.split('/');
+                match parts.next()? {
+                    "watch" | "watch_popup" if parts.next().is_none() => {
+                        let mut ids = url.query_pairs().filter(|(key, _)| key == "v");
+                        let (_, id) = ids.next()?;
+                        if ids.next().is_some() {
+                            return None;
+                        }
+                        video_url(&id).map(Self::Youtube)
+                    }
+                    "shorts" | "live" | "embed" => video_url(parts.next()?)
+                        .filter(|_| parts.next().is_none())
+                        .map(Self::Youtube),
+                    _ => None,
+                }
+            }
+            "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com" => {
+                let (artist, track) = path.split_once('/')?;
+                if matches!(artist, "charts" | "discover" | "stations")
+                    || matches!(
+                        track,
+                        "tracks"
+                            | "albums"
+                            | "sets"
+                            | "reposts"
+                            | "likes"
+                            | "spotlight"
+                            | "comments"
+                            | "followers"
+                            | "following"
+                            | "popular-tracks"
+                    )
+                    || [artist, track].iter().any(|slug| !valid_slug(slug))
+                {
+                    return None;
+                }
+                Some(Self::SoundCloud(format!("https://soundcloud.com/{path}")))
+            }
+            "open.spotify.com" => {
+                let path = match path.split_once('/') {
+                    Some((locale, rest))
+                        if locale.strip_prefix("intl-").is_some_and(|code| {
+                            code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_lowercase())
+                        }) =>
+                    {
+                        rest
+                    }
+                    _ => path,
+                };
+                let id = path.strip_prefix("track/")?;
+                (id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+                    .then(|| Self::Spotify(id.to_owned()))
+            }
+            _ => None,
+        }
+    }
+
+    fn playback(self) -> Option<(&'static str, &'static str, String)> {
+        match self {
+            Self::Youtube(url) => Some(("youtube", "Youtube", url)),
+            Self::SoundCloud(url) => Some(("soundcloud", "Soundcloud", url)),
+            Self::Spotify(_) => None,
+        }
     }
 }
 
-fn single_segment(path: &str) -> bool {
-    !path.is_empty() && !path.contains('/')
+fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-/// Resolves title, duration and artwork before the track is queued.
+pub(super) fn video_url(id: &str) -> Option<String> {
+    (id.len() == 11 && valid_slug(id)).then(|| format!("https://www.youtube.com/watch?v={id}"))
+}
+
+/// Resolves metadata before the track is queued.
 pub async fn resolve(url: &str) -> Result<TrackInfo> {
+    let source = Source::parse(url)
+        .context("use a single YouTube, SoundCloud or Spotify track link (not a collection)")?;
+    if let Source::Spotify(id) = source {
+        return super::spotify::resolve(&id).await;
+    }
+    let (extractor, extractor_key, url) =
+        source.playback().context("unsupported playback source")?;
+    let dump = metadata(extractor, &["--no-playlist", "--flat-playlist"], &url).await?;
+    single_track(&dump, extractor_key, url)
+}
+
+fn extractor_selector(extractor: &str) -> String {
+    format!(r"-all,^(?:{extractor})(?:\+.+)?$")
+}
+
+pub(super) async fn metadata(extractor: &str, flags: &[&str], target: &str) -> Result<Value> {
     let output = tokio::time::timeout(
         METADATA_TIMEOUT,
         tokio::process::Command::new("yt-dlp")
             .kill_on_drop(true)
-            .args([
-                "--dump-single-json",
-                "--no-playlist",
-                "--no-warnings",
-                "--skip-download",
-            ])
-            .arg(url)
+            .args(["--use-extractors", &extractor_selector(extractor)])
+            .args(["--dump-single-json", "--simulate", "--no-warnings"])
+            .args(flags)
+            .args(["--", target])
             .stdin(Stdio::null())
-            .stderr(Stdio::piped())
             .output(),
     )
     .await
@@ -81,20 +170,62 @@ pub async fn resolve(url: &str) -> Result<TrackInfo> {
     .context("failed to run yt-dlp; is it installed?")?;
 
     if !output.status.success() {
-        bail!("yt-dlp rejected the URL: {}", last_line(&output.stderr));
+        bail!(
+            "yt-dlp could not resolve the track: {}",
+            last_line(&output.stderr)
+        );
     }
-    let dump: Dump =
-        serde_json::from_slice(&output.stdout).context("yt-dlp returned unexpected metadata")?;
+    serde_json::from_slice(&output.stdout).context("yt-dlp returned unexpected metadata")
+}
+
+pub(super) async fn verify_youtube_audio(url: String) -> Result<TrackInfo> {
+    let dump = metadata(
+        "youtube",
+        &["--no-playlist", "--no-flat-playlist", "-f", AUDIO_FORMAT],
+        &url,
+    )
+    .await
+    .context("could not verify playable audio for the selected YouTube match")?;
+    verified_youtube_track(&dump, url)
+}
+
+fn verified_youtube_track(value: &Value, url: String) -> Result<TrackInfo> {
+    ensure!(
+        value["id"].as_str().and_then(video_url).as_deref() == Some(url.as_str()),
+        "yt-dlp did not return the selected YouTube video"
+    );
+    ensure!(
+        value["acodec"]
+            .as_str()
+            .is_some_and(|codec| !codec.trim().is_empty() && codec != "none")
+            && value["vcodec"] == "none"
+            && value["url"]
+                .as_str()
+                .is_some_and(|media_url| !media_url.trim().is_empty()),
+        "the selected YouTube match has no playable audio-only format"
+    );
+    single_track(value, "Youtube", url)
+}
+
+fn single_track(value: &Value, extractor_key: &str, url: String) -> Result<TrackInfo> {
+    ensure!(
+        value.get("entries").is_none()
+            && value.get("_type").is_none_or(|kind| kind == "video")
+            && value["extractor_key"] == extractor_key,
+        "yt-dlp did not return a single track from the expected source"
+    );
+    let dump = Dump::deserialize(value).context("yt-dlp returned unexpected track metadata")?;
     Ok(TrackInfo {
-        url: url.to_string(),
+        url,
         title: super::dashboard::safe_title(dump.title.as_deref().unwrap_or("Untitled")),
         duration: dump
             .duration
             .filter(|duration| *duration > 0.0)
             .map(|duration| duration.ceil() as u64),
-        thumbnail: dump
-            .thumbnail
-            .filter(|thumbnail| thumbnail.starts_with("https://")),
+        thumbnail: dump.thumbnail.filter(|thumbnail| {
+            thumbnail.starts_with("https://")
+                && Url::parse(thumbnail).is_ok_and(|url| url.host_str().is_some())
+        }),
     })
 }
 
@@ -106,17 +237,23 @@ pub struct Pipeline {
 
 /// Starts `yt-dlp | ffmpeg` for `url`. The returned stream is raw f32 PCM, 48 kHz, stereo.
 pub fn spawn(url: &str) -> Result<Pipeline> {
+    // Never replay a URL supplied by metadata or dispatch through a generic extractor.
+    let (extractor, _, canonical_url) = Source::parse(url)
+        .and_then(Source::playback)
+        .filter(|(_, _, canonical)| canonical == url)
+        .context("invalid playback URL")?;
     let mut downloader = Command::new("yt-dlp")
+        .args(["--use-extractors", &extractor_selector(extractor)])
         .args([
             "--no-playlist",
             "--quiet",
             "--no-warnings",
             "-f",
-            "bestaudio",
+            AUDIO_FORMAT,
             "-o",
             "-",
         ])
-        .arg(url)
+        .args(["--", &canonical_url])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -135,6 +272,8 @@ pub fn spawn(url: &str) -> Result<Pipeline> {
             "-hide_banner",
             "-loglevel",
             "error",
+            "-protocol_whitelist",
+            "pipe",
             "-i",
             "pipe:0",
             "-vn",
@@ -238,29 +377,180 @@ mod tests {
     fn accepts_single_youtube_videos_only() {
         for url in [
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch_popup?v=dQw4w9WgXcQ",
             "https://youtu.be/dQw4w9WgXcQ",
             "https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVMdQw4w9WgXcQ",
             "http://m.youtube.com/watch?v=dQw4w9WgXcQ",
             "https://www.youtube.com/shorts/dQw4w9WgXcQ",
             "https://www.youtube.com/live/dQw4w9WgXcQ?feature=share",
         ] {
-            assert!(is_youtube_url(url), "rejected {url}");
+            assert_eq!(
+                Source::parse(url),
+                video_url("dQw4w9WgXcQ").map(Source::Youtube)
+            );
         }
         for url in [
-            "https://www.youtube.com/playlist?list=PL123",
+            "https://www.youtube.com/playlist?list=PL123&v=dQw4w9WgXcQ",
             "https://www.youtube.com/watch?list=PL123",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&v=aaaaaaaaaaa",
+            "https://www.youtube.com/watch?v=short",
+            "https://www.youtube.com/watch_popup?v=dQw4w9WgXcQ&v=aaaaaaaaaaa",
+            "https://www.youtube.com/watch_popup?v=short",
+            "https://www.youtube.com/redirect?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ/another",
             "https://www.youtube.com/@channel",
             "https://www.youtube.com/c/channel",
             "https://www.youtube.com/",
             "https://youtu.be/",
             "https://example.com/watch?v=dQw4w9WgXcQ",
-            "https://youtube.com.evil.example/watch?v=1",
-            "ftp://youtube.com/watch?v=1",
+            "https://youtube.com.evil.example/watch?v=dQw4w9WgXcQ",
+            "ftp://youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://other.example@youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://youtube.com:8080/watch?v=dQw4w9WgXcQ",
             "not a url",
             "",
         ] {
-            assert!(!is_youtube_url(url), "accepted {url}");
+            assert_eq!(Source::parse(url), None, "accepted {url}");
         }
+    }
+
+    #[test]
+    fn accepts_only_canonical_soundcloud_and_spotify_track_paths() {
+        assert_eq!(
+            Source::parse(
+                "http://m.soundcloud.com/monstercat/pegboard-nerds-disconnected/?utm_source=share#t=10"
+            ),
+            Some(Source::SoundCloud(
+                "https://soundcloud.com/monstercat/pegboard-nerds-disconnected".into()
+            ))
+        );
+        for path in ["track", "intl-de/track"] {
+            assert_eq!(
+                Source::parse(&format!(
+                    "https://open.spotify.com/{path}/1JSTJqkT5qHq8MDJnJbRE1?si=share"
+                )),
+                Some(Source::Spotify("1JSTJqkT5qHq8MDJnJbRE1".into()))
+            );
+        }
+        for url in [
+            "https://on.soundcloud.com/shortlink",
+            "https://soundcloud.com/a",
+            "https://soundcloud.com/a/sets",
+            "https://soundcloud.com/a/sets/b",
+            "https://soundcloud.com/a/reposts",
+            "https://soundcloud.com/charts/top",
+            "https://soundcloud.com/stations/track/a/b",
+            "https://soundcloud.com/a/b%2Fc",
+            "https://soundcloud.com.evil.example/a/b",
+            "https://open.spotify.com/playlist/1JSTJqkT5qHq8MDJnJbRE1",
+            "https://open.spotify.com/intl-de/album/1JSTJqkT5qHq8MDJnJbRE1",
+            "https://open.spotify.com/embed/track/1JSTJqkT5qHq8MDJnJbRE1",
+            "https://open.spotify.com/track/1JSTJqkT5qHq8MDJnJbRE_",
+            "https://open.spotify.com/track/short",
+            "https://open.spotify.com/track/1JSTJqkT5qHq8MDJnJbRE1/other",
+            "https://open.spotify.com.evil.example/track/1JSTJqkT5qHq8MDJnJbRE1",
+        ] {
+            assert_eq!(Source::parse(url), None, "accepted {url}");
+        }
+    }
+
+    #[test]
+    fn rejects_collection_and_wrong_extractor_metadata() {
+        let url = "https://soundcloud.com/a/b";
+        let mut dump = serde_json::json!({
+            "extractor": "soundcloud",
+            "extractor_key": "Soundcloud",
+            "title": "Track",
+            "webpage_url": "https://example.test/"
+        });
+        assert_eq!(
+            single_track(&dump, "Soundcloud", url.into()).unwrap().url,
+            url
+        );
+        dump["extractor_key"] = "Youtube".into();
+        assert!(single_track(&dump, "Soundcloud", url.into()).is_err());
+        dump["extractor_key"] = "Soundcloud".into();
+        dump["_type"] = "playlist".into();
+        assert!(single_track(&dump, "Soundcloud", url.into()).is_err());
+        dump["_type"] = "video".into();
+        dump["entries"] = serde_json::json!([]);
+        assert!(single_track(&dump, "Soundcloud", url.into()).is_err());
+        for invalid in [
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://example.test/",
+            "https://open.spotify.com/track/1JSTJqkT5qHq8MDJnJbRE1",
+        ] {
+            assert!(spawn(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn youtube_verification_requires_selected_audio_and_preserves_canonical_url() {
+        let canonical = video_url("6cucosmPj-A").unwrap();
+        let thumbnail = "https://i.ytimg.com/vi/6cucosmPj-A/hqdefault.jpg";
+        let media = "https://media.example.test/playback?signature=example";
+        let mut dump = serde_json::json!({
+            "id": "6cucosmPj-A",
+            "extractor": "youtube+example",
+            "extractor_key": "Youtube",
+            "title": "Track",
+            "thumbnail": thumbnail,
+            "formats": [{"acodec": "opus", "vcodec": "none", "url": media}]
+        });
+        let parse = |dump: &Value| verified_youtube_track(dump, canonical.clone());
+        assert!(
+            parse(&dump)
+                .unwrap_err()
+                .to_string()
+                .contains("no playable audio-only format")
+        );
+        dump["acodec"] = "opus".into();
+        dump["vcodec"] = "none".into();
+        dump["url"] = media.into();
+        let track = parse(&dump).unwrap();
+        assert_eq!(track.url, canonical);
+        assert_eq!(track.thumbnail.as_deref(), Some(thumbnail));
+
+        for (field, invalid) in [
+            ("id", "dQw4w9WgXcQ"),
+            ("extractor_key", "Generic"),
+            ("extractor_key", "Youtube+example"),
+            ("_type", "playlist"),
+            ("acodec", "none"),
+            ("vcodec", "avc1"),
+            ("url", ""),
+        ] {
+            let mut invalid_dump = dump.clone();
+            invalid_dump[field] = invalid.into();
+            assert!(parse(&invalid_dump).is_err(), "accepted {field}: {invalid}");
+        }
+        dump["thumbnail"] = "http://example.test/cover.jpg".into();
+        assert_eq!(parse(&dump).unwrap().thumbnail, None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires public network access, yt-dlp and ffmpeg"]
+    async fn public_track_smoke() -> Result<()> {
+        for link in [
+            "https://soundcloud.com/monstercat/pegboard-nerds-disconnected",
+            "https://open.spotify.com/track/1JSTJqkT5qHq8MDJnJbRE1",
+        ] {
+            let track = resolve(link).await?;
+            let Pipeline {
+                mut audio,
+                children,
+            } = spawn(&track.url)?;
+            let read = tokio::task::spawn_blocking(move || {
+                let mut pcm = vec![0; 48_000 * 2 * size_of::<f32>()];
+                audio.read_exact(&mut pcm)?;
+                Ok::<_, io::Error>(pcm.iter().any(|&byte| byte != 0))
+            });
+            let result = tokio::time::timeout(Duration::from_secs(30), read).await;
+            dispose(children);
+            ensure!(result???, "expected non-silent PCM for {link}");
+            println!("{}: one second of PCM from {}", track.title, track.url);
+        }
+        Ok(())
     }
 
     #[test]

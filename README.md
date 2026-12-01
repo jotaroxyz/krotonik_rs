@@ -1,14 +1,14 @@
 # krotonik
 
 Discord bot for slodziaki: slash commands backed by one MariaDB database, a Google Drive media
-pool, and a YouTube music player that stays in the configured voice channel.
+pool, and a music player that stays in the configured voice channel.
 
 ## commands
 
 | command | behaviour |
 | --- | --- |
 | `/level` | your live activity profile: XP, level, remaining XP, voice minutes, ranks |
-| `/music play <url>` `/music remove id:<number>` | queue a YouTube track or remove an upcoming track by its current queue position |
+| `/music play <url>` `/music remove id:<number>` | queue a YouTube, SoundCloud or Spotify track link, or remove an upcoming track by its current queue position |
 | `/music pause` `/music resume` `/music skip` | control the current track |
 | `/rr create` | interactive wizard to build a reaction-role message (buttons, role/string selects, modals); component ids expire with the session |
 | `/rr list` `/rr delete` `/rr add` `/rr remove` | manage stored reaction-role messages |
@@ -23,7 +23,12 @@ The music player needs `channels.voice` and `channels.music`. It joins the voice
 stays there, renders the dashboard and queue as two embeds in `channels.music`, and only answers
 music controls from members connected to `channels.voice`. Upcoming tracks are numbered from 1,
 excluding the current track. Within a run, a dropdown selection still refers to the same track
-if its position changes. Playback shells out to `yt-dlp` and `ffmpeg`.
+if its position changes. Playback uses `yt-dlp` and `ffmpeg`.
+
+Only single tracks are supported. Use full `soundcloud.com/artist/track` links for SoundCloud.
+Spotify links play audio from YouTube, not Spotify. The bot picks the closest match by title,
+artist and duration, which doesn't guarantee the same recording. If there is no close match or
+the chosen video has no playable audio, the track isn't queued.
 
 **warning:** registration overwrites the application's command list. This build registers six
 roots (`/add`, `/funny_image`, `/level`, `/music`, `/nick`, `/rr`); anything else registered on

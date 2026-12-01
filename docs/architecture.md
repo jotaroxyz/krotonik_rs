@@ -185,8 +185,11 @@ track and the dashboard message, so commands and controls only send messages; no
 shared behind locks.
 
 Playback is `yt-dlp -f bestaudio | ffmpeg -f f32le 48k stereo`, wrapped as a non-seekable
-songbird input (only one track plays at a time, so gapless mixing is not a concern). Each entry
-resolves title, duration and thumbnail through `yt-dlp --dump-single-json` before it is queued.
+songbird input (only one track plays at a time, so gapless mixing is not a concern). YouTube and
+SoundCloud metadata comes from `yt-dlp` using only the matching single-track extractor.
+Spotify metadata comes from the public track embed. the resolver ranks up to six YouTube search
+results by title, artist and duration, then checks only the chosen video for an audio-only format
+in a `yt-dlp` simulation. it queues the canonical video URL, not a direct media URL.
 The queue embed and dropdown labels number upcoming tracks from 1, excluding the current track.
 The actor resolves `/music remove id:<number>` by position in the live queue. The dropdown uses
 process-local, monotonic track ids, so a selection won't target a different track when positions

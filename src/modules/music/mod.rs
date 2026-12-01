@@ -1,4 +1,4 @@
-//! YouTube music player.
+//! Music player.
 //!
 //! The bot joins `channels.voice` at startup and stays there. A single actor task owns the
 //! queue, one songbird track at a time and the dashboard message in `channels.music`, so no
@@ -6,6 +6,7 @@
 
 mod dashboard;
 mod player;
+mod spotify;
 mod ytdlp;
 
 use std::collections::VecDeque;
@@ -311,9 +312,6 @@ impl MusicService {
     }
 
     pub async fn add(&self, url: &str) -> Result<String> {
-        if !ytdlp::is_youtube_url(url) {
-            bail!("only YouTube links are supported");
-        }
         let info = ytdlp::resolve(url).await?;
         let (reply, receiver) = oneshot::channel();
         self.sender
@@ -406,8 +404,12 @@ impl MusicService {
             }
             let modal = CreateModal::new(dashboard::MODAL, "Add a track").components(vec![
                 CreateActionRow::InputText(
-                    CreateInputText::new(InputTextStyle::Short, "YouTube URL", "url")
-                        .max_length(500),
+                    CreateInputText::new(
+                        InputTextStyle::Short,
+                        "YouTube, SoundCloud or Spotify track link",
+                        "url",
+                    )
+                    .max_length(500),
                 ),
             ]);
             component

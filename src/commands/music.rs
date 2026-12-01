@@ -16,15 +16,15 @@ const UNAVAILABLE: &str = "Music is not configured in this server.";
 const NOT_IN_VOICE: &str = "You must be connected to the music voice channel to control playback.";
 
 pub fn command() -> Command {
-    Command::new("music", "Play YouTube music in the voice channel")
+    Command::new("music", "Play music in the voice channel")
         .dm_permission(false)
         .subcommands(vec![
-            Command::new("play", "Add a YouTube track to the queue")
+            Command::new("play", "Add a track to the queue")
                 .options(vec![
                     CreateCommandOption::new(
                         CommandOptionType::String,
                         "url",
-                        "YouTube video link",
+                        "Single YouTube, SoundCloud or Spotify track link",
                     )
                     .required(true),
                 ])

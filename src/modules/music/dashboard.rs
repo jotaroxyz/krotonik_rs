@@ -49,7 +49,7 @@ pub struct View {
     pub hidden: usize,
 }
 
-/// Removes the markdown Discord would interpret and caps the length of a YouTube title.
+/// Removes the markdown Discord would interpret and caps the length of a track title.
 pub fn safe_title(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
