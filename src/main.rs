@@ -55,6 +55,7 @@ async fn main() -> ExitCode {
     };
     let commands = match Commands::new(vec![
         commands::level::command(),
+        commands::nicknames::command(),
         commands::reaction_roles::command(),
     ]) {
         Ok(commands) => commands,

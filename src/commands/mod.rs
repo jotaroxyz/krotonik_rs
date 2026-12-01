@@ -6,6 +6,7 @@
 
 pub mod dispatch;
 pub mod level;
+pub mod nicknames;
 pub mod reaction_roles;
 
 use std::collections::HashMap;
@@ -262,6 +263,13 @@ pub fn option_channel(
 ) -> Option<serenity::all::ChannelId> {
     match find_option(interaction, name)?.value {
         CommandDataOptionValue::Channel(channel) => Some(channel),
+        _ => None,
+    }
+}
+
+pub fn option_user(interaction: &CommandInteraction, name: &str) -> Option<serenity::all::UserId> {
+    match find_option(interaction, name)?.value {
+        CommandDataOptionValue::User(user) => Some(user),
         _ => None,
     }
 }

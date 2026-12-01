@@ -30,6 +30,7 @@ Rust types replace the dynamic layers; where a constraint was runtime-only in Ty
 | `src/modules/reaction_roles/handler.rs` | `src/modules/reaction_roles/handler.ts` | reaction add/remove -> role changes |
 | `src/modules/reaction_roles/wizard.rs` | `src/modules/reaction_roles/wizard.ts` | collector-driven interaction wizard |
 | `src/commands/reaction_roles.rs` | `src/commands/reaction_roles.ts` | `/rr create/list/delete/add/remove` |
+| `src/commands/nicknames.rs` | `src/commands/cringe_nicknamer.ts` | `/nick` renames and the nickname generator |
 
 serenity's `EventHandler` is a single struct rather than one listener per event, so
 `src/events/*` becomes methods on `client::Handler`. modules that need gateway events (reaction
@@ -129,6 +130,11 @@ name), events stay one handler per Discord event.
   embed fields are re-sent; `timestamp` and `url` are not preserved.
 - the per-configuration promise queue from `wizard.ts` is not ported: storage serialises
   mutations per dataset key, which gives the same ordering guarantee for these updates.
+- the nickname word pool drops one slur from `cringe_nicknamer.ts`. nickname generation is
+  otherwise unchanged (same patterns, optional suffix, 32-unit truncation, 750 ms pacing).
+- clearing a nickname sends an empty nickname because serenity's `EditMember` cannot express
+  `null`; Discord treats an empty nickname as "no nickname". a rejection appears as a failed
+  rename in the progress output.
 
 - music dashboard and its `music` channel handling are not ported. the `music` key stays in
   existing `channels` data so the TypeScript bot can still read the same row set.

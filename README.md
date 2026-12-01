@@ -13,17 +13,18 @@ same MariaDB schema, same commands, same datasets. the music dashboard is intent
 | slash command registry and interaction dispatch | ported |
 | level system and `/level` | ported |
 | reaction roles and `/rr` | ported |
-| nicknames | pending |
+| nicknames and `/nick` | ported |
 | Google Drive | pending |
 | voice playback (songbird, no dashboard) | pending |
 
-ported commands: `/level` and `/rr` (create/list/delete/add/remove). the level system needs
+ported commands: `/level`, `/rr` (create/list/delete/add/remove) and `/nick`
+(clear_all/cringe_me/cringe_user/cringe_all/niglet). the level system needs
 `channels.scoreboard` configured and distinct from `channels.music`; it tracks message XP, voice
 minutes and maintains the leaderboard message. `/rr create` is an interactive wizard
 (buttons, role/string selects, modals) whose component ids expire with the session.
 
 **warning:** registration overwrites the application's command list. running this build against
-an application that still serves unported commands (nicknames, add/funny) removes them. use a
+an application that still serves unported commands (`/add`, `/funny_image`) removes them. use a
 separate application while the port is incomplete.
 see [docs/architecture.md](docs/architecture.md) for the layout and the porting map.
 
