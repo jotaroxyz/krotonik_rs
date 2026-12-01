@@ -5,6 +5,7 @@
 //! initialisation order with `logger` and `storage` last.
 
 pub mod level_system;
+pub mod reaction_roles;
 pub mod storage;
 
 use std::collections::HashSet;
@@ -12,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use serenity::all::{Message, VoiceState};
+use serenity::all::{Message, Reaction, VoiceState};
 use serenity::cache::Cache;
 use serenity::{async_trait, http::Http};
 
@@ -37,6 +38,8 @@ impl BotContext {
 pub trait GatewayEvents: Send + Sync {
     async fn message(&self, _message: &Message) {}
     async fn voice_state_update(&self, _old: Option<&VoiceState>, _new: &VoiceState) {}
+    async fn reaction_add(&self, _reaction: &Reaction) {}
+    async fn reaction_remove(&self, _reaction: &Reaction) {}
 }
 
 #[async_trait]

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serenity::all::{
     ActivityData, Client, Context, CreateMessage, EventHandler, GatewayIntents, Guild, Interaction,
-    Member, Message, OnlineStatus, Ready, UnavailableGuild, VoiceState,
+    Member, Message, OnlineStatus, Reaction, Ready, UnavailableGuild, VoiceState,
 };
 use serenity::async_trait;
 use tokio::sync::oneshot;
@@ -128,6 +128,18 @@ impl EventHandler for Handler {
     async fn voice_state_update(&self, _ctx: Context, old: Option<VoiceState>, new: VoiceState) {
         for hook in self.app.hooks().await {
             hook.voice_state_update(old.as_ref(), &new).await;
+        }
+    }
+
+    async fn reaction_add(&self, _ctx: Context, add_reaction: Reaction) {
+        for hook in self.app.hooks().await {
+            hook.reaction_add(&add_reaction).await;
+        }
+    }
+
+    async fn reaction_remove(&self, _ctx: Context, removed_reaction: Reaction) {
+        for hook in self.app.hooks().await {
+            hook.reaction_remove(&removed_reaction).await;
         }
     }
 

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use krotonik::app::App;
 use krotonik::commands::{self, Commands};
 use krotonik::modules::level_system::{LevelModule, LevelSystem};
+use krotonik::modules::reaction_roles::{ReactionRolesHandler, ReactionRolesModule};
 use krotonik::modules::{self, BotContext, Modules};
 use krotonik::{client, config, logger, storage};
 
@@ -36,10 +37,14 @@ async fn main() -> ExitCode {
         }
     };
     let level = Arc::new(LevelSystem::new(config.guild_id.clone()));
+    let reaction_roles = Arc::new(ReactionRolesHandler::new());
     let modules = match Modules::new(vec![
         Arc::new(modules::storage::Storage::new(spec)),
         Arc::new(LevelModule {
             service: level.clone(),
+        }),
+        Arc::new(ReactionRolesModule {
+            handler: reaction_roles.clone(),
         }),
     ]) {
         Ok(modules) => modules,
