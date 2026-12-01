@@ -6,9 +6,11 @@ use krotonik::commands::{self, Commands};
 use krotonik::modules::discord_log::LoggerModule;
 use krotonik::modules::google::{Google, GoogleModule};
 use krotonik::modules::level_system::{LevelModule, LevelSystem};
+use krotonik::modules::music::MusicModule;
 use krotonik::modules::reaction_roles::{ReactionRolesHandler, ReactionRolesModule};
 use krotonik::modules::{self, BotContext, Modules};
 use krotonik::{client, config, logger, storage};
+use songbird::Songbird;
 
 /// Starts the gateway, runs the module lifecycle and shuts down on a signal, storage failure
 /// or gateway exit.
@@ -45,6 +47,7 @@ async fn main() -> ExitCode {
     ));
     let level = Arc::new(LevelSystem::new(config.guild_id.clone()));
     let reaction_roles = Arc::new(ReactionRolesHandler::new());
+    let songbird = Songbird::serenity();
     let modules = match Modules::new(vec![
         Arc::new(modules::storage::Storage::new(spec)),
         Arc::new(GoogleModule {
@@ -57,6 +60,7 @@ async fn main() -> ExitCode {
         Arc::new(ReactionRolesModule {
             handler: reaction_roles.clone(),
         }),
+        Arc::new(MusicModule::new(songbird.clone())),
     ]) {
         Ok(modules) => modules,
         Err(error) => {
@@ -68,6 +72,7 @@ async fn main() -> ExitCode {
         commands::add::command(),
         commands::add::funny_image(),
         commands::level::command(),
+        commands::music::command(),
         commands::nicknames::command(),
         commands::reaction_roles::command(),
     ]) {
@@ -89,7 +94,7 @@ async fn main() -> ExitCode {
     };
     storage::on_storage_failure(callback).await;
 
-    let (mut client, ready) = match client::build(app.clone()).await {
+    let (mut client, ready) = match client::build(app.clone(), songbird).await {
         Ok(built) => built,
         Err(error) => {
             log.error_with("Failed to build the Discord client", &error);

@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use serenity::all::{
-    ActivityData, Client, Context, CreateMessage, EventHandler, GatewayIntents, Guild, Interaction,
-    Member, Message, OnlineStatus, Reaction, Ready, UnavailableGuild, VoiceState,
+    ActivityData, Client, Context, CreateInteractionResponse, CreateInteractionResponseMessage,
+    CreateMessage, EventHandler, GatewayIntents, Guild, Interaction, Member, Message, OnlineStatus,
+    Reaction, Ready, UnavailableGuild, VoiceState,
 };
 use serenity::async_trait;
+use songbird::{SerenityInit, Songbird};
 use tokio::sync::oneshot;
 
 use crate::app::App;
@@ -117,12 +119,59 @@ impl EventHandler for Handler {
                 let app = self.app.clone();
                 tokio::spawn(async move { dispatch::handle_autocomplete(app, ctx, command).await });
             }
-            Interaction::Component(component) => root()
-                .scope("interactionCreate")
-                .debug(format!("Unhandled component: {}", component.data.custom_id)),
-            Interaction::Modal(modal) => root()
-                .scope("interactionCreate")
-                .debug(format!("Unhandled modal: {}", modal.data.custom_id)),
+            Interaction::Component(component) => {
+                if !crate::modules::music::is_music_component(&component.data.custom_id) {
+                    root()
+                        .scope("interactionCreate")
+                        .debug(format!("Unhandled component: {}", component.data.custom_id));
+                    return;
+                }
+                let app = self.app.clone();
+                tokio::spawn(async move {
+                    match app.service::<crate::modules::music::MusicService>().await {
+                        Some(music) => {
+                            if let Err(error) = music.handle_component(&ctx, &component).await {
+                                root()
+                                    .scope("music")
+                                    .error_with("Music control failed", &error);
+                            }
+                        }
+                        None => unconfigured(&ctx, &component).await,
+                    }
+                });
+            }
+            Interaction::Modal(modal) => {
+                if !crate::modules::music::is_music_component(&modal.data.custom_id) {
+                    root()
+                        .scope("interactionCreate")
+                        .debug(format!("Unhandled modal: {}", modal.data.custom_id));
+                    return;
+                }
+                let app = self.app.clone();
+                tokio::spawn(async move {
+                    match app.service::<crate::modules::music::MusicService>().await {
+                        Some(music) => {
+                            if let Err(error) = music.handle_modal(&ctx, &modal).await {
+                                root()
+                                    .scope("music")
+                                    .error_with("Music modal failed", &error);
+                            }
+                        }
+                        None => {
+                            let _ = modal
+                                .create_response(
+                                    &ctx.http,
+                                    CreateInteractionResponse::Message(
+                                        CreateInteractionResponseMessage::new()
+                                            .content("Music is not configured in this server.")
+                                            .ephemeral(true),
+                                    ),
+                                )
+                                .await;
+                        }
+                    }
+                });
+            }
             Interaction::Ping(_) => {}
             _ => {}
         }
@@ -238,13 +287,31 @@ async fn welcome(ctx: &Context, member: &Member) {
     }
 }
 
-/// Builds the client with the required intents, presence and handlers.
-pub async fn build(app: Arc<App>) -> Result<(Client, oneshot::Receiver<Result<(), String>>)> {
+/// Builds the client with the required intents, presence, voice manager and handlers.
+pub async fn build(
+    app: Arc<App>,
+    songbird: Arc<Songbird>,
+) -> Result<(Client, oneshot::Receiver<Result<(), String>>)> {
     let (ready_tx, ready_rx) = oneshot::channel();
     let client = Client::builder(&app.config.token, intents())
         .event_handler(Handler::new(app.clone(), ready_tx))
+        .register_songbird_with(songbird)
         .activity(activity(&app))
         .status(status(&app))
         .await?;
     Ok((client, ready_rx))
+}
+
+/// Answers a music control that arrives while the module is not initialised.
+async fn unconfigured(ctx: &Context, interaction: &serenity::all::ComponentInteraction) {
+    let _ = interaction
+        .create_response(
+            &ctx.http,
+            CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .content("Music is not configured in this server.")
+                    .ephemeral(true),
+            ),
+        )
+        .await;
 }

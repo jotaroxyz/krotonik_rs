@@ -1,13 +1,15 @@
 # krotonik
 
-Discord bot for slodziaki: slash commands backed by one MariaDB database, plus a Google Drive
-media pool. Voice playback and the music dashboard are not implemented.
+Discord bot for slodziaki: slash commands backed by one MariaDB database, a Google Drive media
+pool, and a YouTube music player that stays in the configured voice channel.
 
 ## commands
 
 | command | behaviour |
 | --- | --- |
 | `/level` | your live activity profile: XP, level, remaining XP, voice minutes, ranks |
+| `/music play <url>` `/music remove <id>` | queue or drop a YouTube track; `play` answers with the queue id |
+| `/music pause` `/music resume` `/music skip` | control the current track |
 | `/rr create` | interactive wizard to build a reaction-role message (buttons, role/string selects, modals); component ids expire with the session |
 | `/rr list` `/rr delete` `/rr add` `/rr remove` | manage stored reaction-role messages |
 | `/nick clear_all` `/nick cringe_me` `/nick cringe_user` `/nick cringe_all` `/nick niglet` | rename one member, yourself, or everyone |
@@ -17,9 +19,14 @@ media pool. Voice playback and the music dashboard are not implemented.
 The level system needs `channels.scoreboard` configured and distinct from `channels.music`; it
 tracks message XP and voice minutes and maintains the leaderboard message. `/rr` is owner-only.
 
-**warning:** registration overwrites the application's command list. This build registers five
-roots (`/add`, `/funny_image`, `/level`, `/nick`, `/rr`); anything else registered on the same
-Discord application is removed.
+The music player needs `channels.voice` and `channels.music`. It joins the voice channel once and
+stays there, renders the dashboard and queue as two embeds in `channels.music`, and only answers
+music controls from members connected to `channels.voice`. Playback shells out to `yt-dlp` and
+`ffmpeg`.
+
+**warning:** registration overwrites the application's command list. This build registers six
+roots (`/add`, `/funny_image`, `/level`, `/music`, `/nick`, `/rr`); anything else registered on
+the same Discord application is removed.
 
 Layout, module lifecycle and design constraints: [docs/architecture.md](docs/architecture.md).
 
@@ -34,6 +41,7 @@ Layout, module lifecycle and design constraints: [docs/architecture.md](docs/arc
 - MariaDB 10.11+.
 - Google OAuth credentials with Drive access (client id, secret, refresh token). Drive uploads
   use the configured subfolders.
+- `yt-dlp` and `ffmpeg` on `PATH`; the music player spawns them for every track.
 
 ## setup
 

@@ -28,10 +28,12 @@ Where things live:
 | `src/modules/level_system/` | `state` (maths, totals, ranking), `service` (tracking, scoreboard, notices) |
 | `src/modules/reaction_roles/` | `emoji`, `messages` (persistence), `handler` (reaction → role), `wizard` |
 | `src/modules/google/` | Drive client, snapshot scan, uploads, media streaming |
+| `src/modules/music/` | `ytdlp` (metadata, `yt-dlp`\|`ffmpeg` pipeline), `dashboard` (embeds, controls, stale sweep), `player` (songbird input), `mod` (module, service, queue actor) |
 | `src/modules/discord_log.rs` | log mirror sink |
 | `src/commands/mod.rs` | command metadata, validation, registration, option readers |
 | `src/commands/dispatch.rs` | routing, authorisation, cooldowns, replies |
 | `src/commands/level.rs`, `src/commands/add.rs` | `/level`, `/add funny_image`, `/funny_image` |
+| `src/commands/music.rs` | `/music` queue and playback controls |
 | `src/commands/nicknames/` | command metadata, word pools, generator, renames |
 | `src/commands/reaction_roles/` | command metadata, embed rendering, wizard flow, crud |
 
@@ -45,7 +47,8 @@ Where things live:
 3. `Modules::new`, which rejects duplicates, missing dependencies and cycles, then
    topologically sorts.
 4. `Commands::new`, which validates command metadata before anything is registered.
-5. `App`, then the storage failure callback, then `client::build` (intents, presence, handler).
+5. `App`, then the storage failure callback, then `client::build` (intents, presence, songbird
+   voice manager, handler).
 6. `modules.initialize(pre-ready)`, then the gateway task starts, then a `select!` waits for
    either `ready` or an early exit.
 
@@ -172,6 +175,28 @@ wizard additionally rejects managed roles and `@everyone`. `/rr create` is an in
 wizard whose custom ids carry a session, step and action, so stale components from an earlier
 render are ignored.
 
+### music
+
+One voice connection to `channels.voice`, kept alive for the process lifetime: a 1 s actor tick
+rejoins after a kick or channel change, and serenity forwards voice state updates to songbird for
+transparent reconnects. A connection attempt runs off the actor, and a track interrupted by a
+lost connection is queued again at the front. A single actor task owns the queue, the current
+track and the dashboard message, so commands and controls only send messages; no queue state is
+shared behind locks.
+
+Playback is `yt-dlp -f bestaudio | ffmpeg -f f32le 48k stereo`, wrapped as a non-seekable
+songbird input (only one track plays at a time, so gapless mixing is not a concern). Queue ids
+are process-local and monotonic; each entry resolves title, duration and thumbnail through
+`yt-dlp --dump-single-json` before it is queued.
+
+`channels.music` holds one bot message with two embeds ("Now playing" / "Paused" / "Idle", and
+the queue) plus a button row (resume, pause, skip, add) and a select menu that removes a queued
+track. Every control and every `/music` subcommand requires the caller to be connected to
+`channels.voice`. The dashboard updates every 5 s while a track plays, is recreated when deleted,
+and a stale dashboard from a previous run is swept on startup. Initialisation fails when the
+configured channels are missing, wrong-typed, in another guild, or lack the bot permissions;
+missing keys disable the module instead.
+
 ### google drive
 
 A REST client for the Drive API, used for the funny-image pool. The root folder is a source
@@ -211,7 +236,8 @@ optional and each reader treats a missing key as "feature unconfigured":
 | --- | --- | --- |
 | `channels.logs` | log module | log mirror destination |
 | `channels.scoreboard` | level system | leaderboard channel, required to start the module |
-| `channels.music` | log module, level system | collision guard only |
+| `channels.music` | music, log module, level system | music dashboard and queue; must differ from `channels.voice` and (for the other modules) the scoreboard |
+| `channels.voice` | music | voice channel the bot joins and stays in; required to start the module |
 | `channels.welcome`, `channels.verify` | gateway member-join handler | welcome message target and channel link |
 | `google.funny` | `/add funny_image`, `/funny_image` | Drive folder, defaults to the root constant |
 | `roles.add_funny_image` | `/add funny_image` | role allowed to upload |

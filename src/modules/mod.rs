@@ -7,6 +7,7 @@
 pub mod discord_log;
 pub mod google;
 pub mod level_system;
+pub mod music;
 pub mod reaction_roles;
 pub mod storage;
 

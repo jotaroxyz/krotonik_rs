@@ -7,6 +7,7 @@
 pub mod add;
 pub mod dispatch;
 pub mod level;
+pub mod music;
 pub mod nicknames;
 pub mod reaction_roles;
 
@@ -273,6 +274,13 @@ pub fn option_attachment<'a>(
         _ => return None,
     };
     interaction.data.resolved.attachments.get(&id)
+}
+
+pub fn option_integer(interaction: &CommandInteraction, name: &str) -> Option<i64> {
+    match find_option(interaction, name)?.value {
+        CommandDataOptionValue::Integer(value) => Some(value),
+        _ => None,
+    }
 }
 
 pub fn option_user(interaction: &CommandInteraction, name: &str) -> Option<serenity::all::UserId> {
