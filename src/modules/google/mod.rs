@@ -648,6 +648,12 @@ impl Module for GoogleModule {
 mod tests {
     use super::*;
 
+    #[test]
+    fn google_new_without_process_tls_provider() {
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+        let _google = Google::new("id".into(), "secret".into(), "token".into());
+    }
+
     fn file(id: &str, name: &str) -> DriveFile {
         DriveFile {
             id: id.into(),

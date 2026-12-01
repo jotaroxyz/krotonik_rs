@@ -40,6 +40,10 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(error) = install_tls_provider() {
+        log.error(error);
+        return ExitCode::FAILURE;
+    }
     let google = Arc::new(Google::new(
         config.google_client_id.clone(),
         config.google_client_secret.clone(),
@@ -146,6 +150,14 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn install_tls_provider() -> Result<(), &'static str> {
+    // Both Ring and AWS-LC are compiled in, so Rustls cannot infer a process default.
+    // Choose Ring explicitly for clients that rely on the process default.
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| "Failed to install Ring TLS provider: a process provider is already installed")
+}
+
 /// Turns the common gateway refusals into the configuration step that fixes them.
 fn explain_gateway_failure(
     log: &logger::Logger,
@@ -162,5 +174,19 @@ fn explain_gateway_failure(
         Ok(Err(error)) => log.error_with("Gateway exited", error),
         Ok(Ok(())) => log.error("Gateway stopped unexpectedly"),
         Err(error) => log.error_with("Gateway task failed", error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_provider_supports_google_and_voice() {
+        install_tls_provider().unwrap();
+        let _google = Google::new("id".into(), "secret".into(), "token".into());
+        let _voice_tls = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
     }
 }
