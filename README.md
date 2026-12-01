@@ -8,7 +8,7 @@ pool, and a music player that stays in the configured voice channel.
 | command | behaviour |
 | --- | --- |
 | `/level` | your live activity profile: XP, level, remaining XP, voice minutes, ranks |
-| `/music play <url>` `/music remove id:<number>` | queue a YouTube, SoundCloud or Spotify track link, or remove an upcoming track by its current queue position |
+| `/music play <url>` `/music remove id:<track or position>` | queue a YouTube, SoundCloud or Spotify track link, or remove an upcoming track |
 | `/music pause` `/music resume` `/music skip` | control the current track |
 | `/rr create` | interactive wizard to build a reaction-role message (buttons, role/string selects, modals); component ids expire with the session |
 | `/rr list` `/rr delete` `/rr add` `/rr remove` | manage stored reaction-role messages |
@@ -22,8 +22,10 @@ tracks message XP and voice minutes and maintains the leaderboard message. `/rr`
 The music player needs `channels.voice` and `channels.music`. It joins the voice channel once and
 stays there, renders the dashboard and queue as two embeds in `channels.music`, and only answers
 music controls from members connected to `channels.voice`. Upcoming tracks are numbered from 1,
-excluding the current track. Within a run, a dropdown selection still refers to the same track
-if its position changes. Playback uses `yt-dlp` and `ffmpeg`.
+excluding the current track. For `/music remove`, search by title or position prefix, or enter
+a number to remove that position in the live queue. Autocomplete and dashboard picks use the
+Discord interaction ID that added the track, not its position. A stale pick removes nothing,
+even after a restart. Playback uses `yt-dlp` and `ffmpeg`.
 
 Only single tracks are supported. Use full `soundcloud.com/artist/track` links for SoundCloud.
 Spotify links play audio from YouTube, not Spotify. The bot picks the closest match by title,

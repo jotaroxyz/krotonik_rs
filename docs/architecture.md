@@ -190,10 +190,11 @@ SoundCloud metadata comes from `yt-dlp` using only the matching single-track ext
 Spotify metadata comes from the public track embed. the resolver ranks up to six YouTube search
 results by title, artist and duration, then checks only the chosen video for an audio-only format
 in a `yt-dlp` simulation. it queues the canonical video URL, not a direct media URL.
-The queue embed and dropdown labels number upcoming tracks from 1, excluding the current track.
-The actor resolves `/music remove id:<number>` by position in the live queue. The dropdown uses
-process-local, monotonic track ids, so a selection won't target a different track when positions
-change within a run. This guarantee does not extend across restarts.
+The actor resolves `/music remove id:<number>` by position in the live queue. Autocomplete
+searches upcoming tracks without playback maintenance or dashboard updates. Each track uses
+its `/music play` or dashboard Add modal interaction snowflake as its ID. Autocomplete sends
+`track:<id>` and the dashboard sends a decimal ID string, so position changes do not retarget
+selections. A stale selection removes nothing, even after a restart.
 
 `channels.music` holds one bot message with two embeds ("Now playing" / "Paused" / "Idle", and
 the queue) plus a button row (resume, pause, skip, add) and a select menu that removes a queued

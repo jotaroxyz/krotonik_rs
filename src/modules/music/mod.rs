@@ -19,8 +19,8 @@ use serenity::all::{
     ActionRowComponent, Channel, ChannelId, ChannelType, ComponentInteraction,
     ComponentInteractionDataKind, CreateActionRow, CreateAllowedMentions, CreateInputText,
     CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, CreateModal,
-    EditInteractionResponse, EditMessage, GuildId, InputTextStyle, MessageId, ModalInteraction,
-    ModalInteractionData, Permissions, UserId,
+    EditInteractionResponse, EditMessage, GuildId, InputTextStyle, InteractionId, MessageId,
+    ModalInteraction, ModalInteractionData, Permissions, UserId,
 };
 use serenity::async_trait;
 use serenity::cache::Cache;
@@ -50,6 +50,8 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pause/resume is reflected by `get_info` only after the mixer's next tick.
 const SETTLE: Duration = Duration::from_secs(2);
 const QUEUE_DISPLAY: usize = 25;
+const QUEUE_SEARCH_LIMIT: usize = 25;
+const QUEUE_SEARCH_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Discord's "Unknown Message" error, raised when the dashboard was deleted.
 fn unknown_message(error: &serenity::Error) -> bool {
@@ -207,7 +209,8 @@ fn parse_channel(value: &str, name: &str) -> Result<ChannelId> {
     })?))
 }
 
-enum Removal {
+#[derive(Clone, Copy)]
+pub(crate) enum Removal {
     Position(i64),
     TrackId(u64),
 }
@@ -222,8 +225,50 @@ impl Removal {
     }
 }
 
+pub(crate) enum QueueSearch {
+    Empty,
+    Matches(Vec<QueueMatch>),
+}
+
+pub(crate) struct QueueMatch {
+    pub position: usize,
+    pub id: u64,
+    pub title: String,
+}
+
+fn queue_search(queue: &VecDeque<Track>, query: &str) -> QueueSearch {
+    if queue.is_empty() {
+        return QueueSearch::Empty;
+    }
+
+    let query = query.trim().to_lowercase();
+    let numeric = query.bytes().all(|byte| byte.is_ascii_digit());
+    let matches = queue
+        .iter()
+        .enumerate()
+        .filter_map(|(index, track)| {
+            let position = index + 1;
+            (query.is_empty()
+                || (numeric && position.to_string().starts_with(&query))
+                || track.info.title.to_lowercase().contains(&query))
+            .then(|| QueueMatch {
+                position,
+                id: track.id,
+                title: track.info.title.clone(),
+            })
+        })
+        .take(QUEUE_SEARCH_LIMIT)
+        .collect();
+    QueueSearch::Matches(matches)
+}
+
 enum Command {
+    SearchQueue {
+        query: String,
+        reply: oneshot::Sender<QueueSearch>,
+    },
     Add {
+        interaction_id: InteractionId,
         info: TrackInfo,
         reply: oneshot::Sender<String>,
     },
@@ -291,7 +336,6 @@ impl MusicService {
                 paused: false,
                 position: 0,
                 message: None,
-                next_id: 1,
                 dirty: true,
             },
             join_tx,
@@ -311,11 +355,15 @@ impl MusicService {
         service
     }
 
-    pub async fn add(&self, url: &str) -> Result<String> {
+    pub async fn add(&self, url: &str, interaction_id: InteractionId) -> Result<String> {
         let info = ytdlp::resolve(url).await?;
         let (reply, receiver) = oneshot::channel();
         self.sender
-            .send(Command::Add { info, reply })
+            .send(Command::Add {
+                interaction_id,
+                info,
+                reply,
+            })
             .map_err(|_| anyhow!("the music player is not running"))?;
         receiver
             .await
@@ -326,10 +374,23 @@ impl MusicService {
         self.remove(Removal::Position(position)).await
     }
 
-    async fn remove(&self, removal: Removal) -> Option<String> {
+    pub(crate) async fn remove(&self, removal: Removal) -> Option<String> {
         self.request(|reply| Command::Remove { removal, reply })
             .await
             .flatten()
+    }
+
+    pub(crate) async fn search_queue(&self, query: &str) -> Option<QueueSearch> {
+        tokio::time::timeout(
+            QUEUE_SEARCH_TIMEOUT,
+            self.request(|reply| Command::SearchQueue {
+                query: query.to_owned(),
+                reply,
+            }),
+        )
+        .await
+        .ok()
+        .flatten()
     }
 
     pub async fn pause(&self) -> bool {
@@ -369,6 +430,10 @@ impl MusicService {
         {
             task.abort();
         }
+    }
+
+    pub(crate) fn guild_id(&self) -> GuildId {
+        self.guild
     }
 
     /// Playback controls are only for members connected to the configured voice channel.
@@ -479,7 +544,7 @@ impl MusicService {
                 ),
             )
             .await?;
-        let content = match self.add(url).await {
+        let content = match self.add(url, modal.id).await {
             Ok(title) => format!("Added — {title}"),
             Err(error) => {
                 root()
@@ -586,6 +651,7 @@ fn modal_value<'a>(data: &'a ModalInteractionData, id: &str) -> Option<&'a str> 
 }
 
 struct Track {
+    /// Snowflake of the interaction that enqueued this track.
     id: u64,
     info: TrackInfo,
     /// Stall restarts so far; a track that keeps stalling is dropped instead.
@@ -606,7 +672,6 @@ struct State {
     paused: bool,
     position: u64,
     message: Option<MessageId>,
-    next_id: u64,
     dirty: bool,
 }
 
@@ -663,6 +728,12 @@ async fn run(
     loop {
         tokio::select! {
             received = receiver.recv() => match received {
+                Some(Command::SearchQueue { query, reply }) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(queue_search(&player.state.queue, &query));
+                    }
+                    continue;
+                }
                 Some(Command::Shutdown { reply }) => {
                     player.end_current();
                     let _ = player.songbird.leave(player.guild).await;
@@ -909,12 +980,14 @@ impl Player {
 
     async fn handle(&mut self, command: Command) {
         match command {
-            Command::Add { info, reply } => {
-                let id = self.state.next_id;
-                self.state.next_id += 1;
+            Command::Add {
+                interaction_id,
+                info,
+                reply,
+            } => {
                 let title = info.title.clone();
                 self.state.queue.push_back(Track {
-                    id,
+                    id: interaction_id.get(),
                     info,
                     stalls: 0,
                 });
@@ -957,9 +1030,8 @@ impl Player {
                 self.state.dirty = true;
                 let _ = reply.send(skipped);
             }
-            Command::Shutdown { reply } => {
-                // handled by the run loop; kept for exhaustiveness
-                let _ = reply.send(());
+            Command::SearchQueue { .. } | Command::Shutdown { .. } => {
+                unreachable!("handled by the run loop");
             }
         }
     }
@@ -1055,20 +1127,51 @@ mod tests {
 
     use super::*;
 
+    fn track(id: u64, title: impl Into<String>) -> Track {
+        Track {
+            id,
+            info: TrackInfo {
+                url: String::new(),
+                title: title.into(),
+                duration: None,
+                thumbnail: None,
+            },
+            stalls: 0,
+        }
+    }
+
     fn queue() -> VecDeque<Track> {
         [1, 7, 9, 12]
             .into_iter()
-            .map(|id| Track {
-                id,
-                info: TrackInfo {
-                    url: String::new(),
-                    title: id.to_string(),
-                    duration: None,
-                    thumbnail: None,
-                },
-                stalls: 0,
-            })
+            .map(|id| track(id, format!("Song {id}")))
             .collect()
+    }
+
+    fn matches(queue: &VecDeque<Track>, query: &str) -> Vec<(usize, u64)> {
+        let QueueSearch::Matches(matches) = queue_search(queue, query) else {
+            panic!("expected a nonempty queue");
+        };
+        matches
+            .into_iter()
+            .map(|track| (track.position, track.id))
+            .collect()
+    }
+
+    #[test]
+    fn queue_search_returns_ids_after_filtering_and_caps_results() {
+        let mut queue: VecDeque<_> = (101..=130).map(|id| track(id, "Other song")).collect();
+        queue[29].info.title = "Mixed CASE".into();
+        assert_eq!(matches(&queue, "cAsE"), [(30, 130)]);
+        assert_eq!(matches(&queue, "3"), [(3, 103), (30, 130)]);
+        let first_25: Vec<_> = (1..=25)
+            .map(|position| (position, position as u64 + 100))
+            .collect();
+        assert_eq!(matches(&queue, ""), first_25);
+        assert!(matches(&queue, "no match").is_empty());
+        assert!(matches!(
+            queue_search(&VecDeque::new(), ""),
+            QueueSearch::Empty
+        ));
     }
 
     #[test]
@@ -1100,6 +1203,79 @@ mod tests {
         }
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.front().unwrap().id, 12);
+    }
+
+    #[tokio::test]
+    async fn stale_queue_pick_does_not_remove_track_at_reused_position_after_restart() {
+        fn offline_player() -> Player {
+            Player {
+                http: Arc::new(Http::new("unused")),
+                cache: Arc::new(Cache::default()),
+                songbird: Songbird::serenity(),
+                guild: GuildId::new(1),
+                voice: ChannelId::new(2),
+                channel: ChannelId::new(3),
+                bot: UserId::new(4),
+                call: None,
+                state: State {
+                    queue: VecDeque::new(),
+                    current: None,
+                    paused: false,
+                    position: 0,
+                    message: None,
+                    dirty: true,
+                },
+                join_tx: mpsc::unbounded_channel().0,
+                joining: false,
+                last_render: None,
+                retry_at: None,
+                next_connect: Instant::now(),
+                progress_at: Instant::now(),
+                settle: None,
+                wake: Arc::new(Notify::new()),
+            }
+        }
+
+        async fn add(player: &mut Player, interaction_id: InteractionId, title: &str) {
+            let (reply, result) = oneshot::channel();
+            player
+                .handle(Command::Add {
+                    interaction_id,
+                    info: TrackInfo {
+                        url: String::new(),
+                        title: title.into(),
+                        duration: None,
+                        thumbnail: None,
+                    },
+                    reply,
+                })
+                .await;
+            assert_eq!(result.await.unwrap(), title);
+        }
+
+        let prior_id = InteractionId::new(1_234_567_890_123_456_789);
+        let fresh_id = InteractionId::new(1_234_567_932_066_496_789);
+        let mut prior = offline_player();
+        add(&mut prior, prior_id, "Prior track").await;
+        let [(position, stale_id)]: [(usize, u64); 1] =
+            matches(&prior.state.queue, "1").try_into().unwrap();
+        drop(prior);
+
+        let mut fresh = offline_player();
+        add(&mut fresh, fresh_id, "Fresh track").await;
+        let (reply, result) = oneshot::channel();
+        fresh
+            .handle(Command::Remove {
+                removal: Removal::TrackId(stale_id),
+                reply,
+            })
+            .await;
+        assert_eq!(result.await.unwrap(), None);
+        assert_eq!((position, stale_id), (1, prior_id.get()));
+        assert_eq!(
+            matches(&fresh.state.queue, "1"),
+            [(position, fresh_id.get())]
+        );
     }
 
     #[tokio::test]
