@@ -4,6 +4,7 @@
 //! (`post_ready`), are initialised in dependency order, and shut down in reverse
 //! initialisation order with `logger` and `storage` last.
 
+pub mod level_system;
 pub mod storage;
 
 use std::collections::HashSet;
