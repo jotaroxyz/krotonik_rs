@@ -15,15 +15,15 @@ use crate::logger::root;
 use crate::modules::BotContext;
 use crate::storage::{self, Key, Value};
 
-/// Privileged intents (`GUILD_MEMBERS`, `GUILD_PRESENCES`, `MESSAGE_CONTENT`) must be enabled
-/// in the Discord developer portal.
+/// Privileged intents (`GUILD_MEMBERS`, `MESSAGE_CONTENT`) must be enabled in the Discord
+/// developer portal. `GUILD_PRESENCES` is not requested: the TypeScript bot requested it but
+/// never read presence events.
 fn intents() -> GatewayIntents {
     GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::GUILD_MEMBERS
         | GatewayIntents::MESSAGE_CONTENT
         | GatewayIntents::GUILD_VOICE_STATES
-        | GatewayIntents::GUILD_PRESENCES
         | GatewayIntents::GUILD_MESSAGE_REACTIONS
         | GatewayIntents::DIRECT_MESSAGES
         | GatewayIntents::DIRECT_MESSAGE_REACTIONS

@@ -114,7 +114,7 @@ async fn main() -> ExitCode {
 
     tokio::select! {
         result = &mut gateway => {
-            log.error_with("Gateway exited during startup", &result);
+            explain_gateway_failure(&log, &result);
             app.modules.shutdown(&bot).await;
             return ExitCode::FAILURE;
         }
@@ -138,10 +138,29 @@ async fn main() -> ExitCode {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => log.info("Shutting down..."),
         Some(()) = failure_rx.recv() => log.error("Shutting down after a storage failure"),
-        result = &mut gateway => log.error_with("Gateway exited", &result),
+        result = &mut gateway => explain_gateway_failure(&log, &result),
     }
 
     app.modules.shutdown(&bot).await;
     shard_manager.shutdown_all().await;
     ExitCode::SUCCESS
+}
+
+/// Turns the common gateway refusals into the configuration step that fixes them.
+fn explain_gateway_failure(
+    log: &logger::Logger,
+    result: &Result<Result<(), serenity::Error>, tokio::task::JoinError>,
+) {
+    match result {
+        Ok(Err(serenity::Error::Gateway(
+            serenity::gateway::GatewayError::DisallowedGatewayIntents,
+        ))) => {
+            log.error(
+                "Discord rejected the requested intents: enable Server Members, Presence and Message Content in the developer portal for this application",
+            );
+        }
+        Ok(Err(error)) => log.error_with("Gateway exited", error),
+        Ok(Ok(())) => log.error("Gateway stopped unexpectedly"),
+        Err(error) => log.error_with("Gateway task failed", error),
+    }
 }

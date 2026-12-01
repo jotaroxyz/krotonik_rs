@@ -78,7 +78,14 @@ see [docs/architecture.md](docs/architecture.md) for the layout and the porting 
 | `BOT_ACTIVITY_TYPE` | no | `PLAYING` (default), `WATCHING`, `LISTENING`, `STREAMING`, `COMPETING` |
 | `LOG_LEVEL` | no | `debug`, `info` (default), `warn`, `error` |
 
-discord intents required in the developer portal: server members, message content, presence.
+discord intents required in the developer portal: server members and message content. presence
+is not requested (it is only an outbound status).
+
+### troubleshooting
+
+`Gateway exited: DisallowedGatewayIntents` means the application in the developer portal has not
+enabled the privileged intents this bot asks for: Bot -> Privileged Gateway Intents -> Server
+Members and Message Content.
 
 ## data
 

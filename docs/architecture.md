@@ -158,6 +158,8 @@ name), events stay one handler per Discord event.
   streaming activity type, and the bot has none to offer.
 - discord.js `debug`/`warn`/`error` client events have no serenity equivalent; the gateway
   reports transport failures through the start result and shard lifecycle instead.
+- `GUILD_PRESENCES` is not requested. the TypeScript bot requested it but never handled presence
+  events, so only the outbound status changes, and one privileged intent is dropped.
 - owner display metadata is not fetched yet, so the embed footer has no avatar icon.
 - the level system skips its scoreboard permission pre-check when the guild is not cached; the
   first send/edit then surfaces any permission error.
