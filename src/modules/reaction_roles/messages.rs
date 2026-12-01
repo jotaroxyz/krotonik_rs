@@ -6,6 +6,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::{Result, bail};
+
 use crate::storage::{self, Key, ReactionRoleMessage, Value};
 
 fn now_ms() -> i64 {
@@ -44,7 +46,7 @@ fn messages_of(value: Option<&Value>) -> Vec<ReactionRoleMessage> {
 }
 
 /// Appends a configuration. Duplicated `id` or `messageId` is rejected.
-pub async fn add_message(record: ReactionRoleMessage) -> Result<bool, String> {
+pub async fn add_message(record: ReactionRoleMessage) -> Result<bool> {
     let mut duplicate = false;
     let stored = storage::update(Key::ReactionRoles, |current| {
         let mut messages = messages_of(current);
@@ -58,10 +60,9 @@ pub async fn add_message(record: ReactionRoleMessage) -> Result<bool, String> {
         messages.push(record.clone());
         Value::ReactionRoles(messages)
     })
-    .await
-    .map_err(|error| error.to_string())?;
+    .await?;
     if duplicate {
-        return Err("Reaction role message already exists".into());
+        bail!("Reaction role message already exists");
     }
     Ok(stored)
 }
@@ -72,12 +73,12 @@ pub async fn update_message<F>(
     id: &str,
     guild_id: &str,
     updater: F,
-) -> Result<Option<ReactionRoleMessage>, String>
+) -> Result<Option<ReactionRoleMessage>>
 where
-    F: FnOnce(&ReactionRoleMessage) -> Result<ReactionRoleMessage, String>,
+    F: FnOnce(&ReactionRoleMessage) -> Result<ReactionRoleMessage>,
 {
     let mut committed: Option<ReactionRoleMessage> = None;
-    let mut failure: Option<String> = None;
+    let mut failure: Option<anyhow::Error> = None;
     let stored = storage::update(Key::ReactionRoles, |current| {
         let mut messages = messages_of(current);
         let Some(index) = messages
@@ -103,22 +104,18 @@ where
         }
         Value::ReactionRoles(messages)
     })
-    .await
-    .map_err(|error| error.to_string())?;
+    .await?;
     if let Some(error) = failure {
         return Err(error);
     }
     if !stored {
-        return Err(format!("Failed to update reaction role message: {id}"));
+        bail!("Failed to update reaction role message: {id}");
     }
     Ok(committed)
 }
 
 /// Removes one configuration and returns it.
-pub async fn remove_message(
-    id: &str,
-    guild_id: &str,
-) -> Result<Option<ReactionRoleMessage>, String> {
+pub async fn remove_message(id: &str, guild_id: &str) -> Result<Option<ReactionRoleMessage>> {
     let mut removed = None;
     let stored = storage::update(Key::ReactionRoles, |current| {
         let mut messages = messages_of(current);
@@ -130,20 +127,16 @@ pub async fn remove_message(
         }
         Value::ReactionRoles(messages)
     })
-    .await
-    .map_err(|error| error.to_string())?;
+    .await?;
     if !stored {
-        return Err(format!("Failed to delete reaction role: {id}"));
+        bail!("Failed to delete reaction role: {id}");
     }
     Ok(removed)
 }
 
 /// All configurations for a guild.
-pub async fn guild_messages(guild_id: &str) -> Result<Vec<ReactionRoleMessage>, String> {
-    match storage::get(Key::ReactionRoles)
-        .await
-        .map_err(|error| error.to_string())?
-    {
+pub async fn guild_messages(guild_id: &str) -> Result<Vec<ReactionRoleMessage>> {
+    match storage::get(Key::ReactionRoles).await? {
         Some(Value::ReactionRoles(messages)) => Ok(messages
             .into_iter()
             .filter(|message| message.guild_id == guild_id)

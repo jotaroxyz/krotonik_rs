@@ -25,13 +25,18 @@ Rust types replace the dynamic layers; where a constraint was runtime-only in Ty
 | `src/commands/level.rs` | `src/commands/level.ts` | `/level` profile embed |
 | `src/modules/level_system/state.rs` | `src/modules/level_system/state.ts` | level maths, totals, ranking, scoreboard text |
 | `src/modules/level_system/service.rs` | `src/modules/level_system/service.ts` | voice/message tracking, scoreboard, level-up notices |
+| `src/modules/reaction_roles/emoji.rs` | `src/modules/reaction_roles/emoji.ts` | emoji parsing/equality |
+| `src/modules/reaction_roles/messages.rs` | `src/modules/reaction_roles/messages.ts` | config persistence (add/update/remove/list) |
+| `src/modules/reaction_roles/handler.rs` | `src/modules/reaction_roles/handler.ts` | reaction add/remove -> role changes |
+| `src/modules/reaction_roles/wizard.rs` | `src/modules/reaction_roles/wizard.ts` | collector-driven interaction wizard |
+| `src/commands/reaction_roles.rs` | `src/commands/reaction_roles.ts` | `/rr create/list/delete/add/remove` |
 
 serenity's `EventHandler` is a single struct rather than one listener per event, so
 `src/events/*` becomes methods on `client::Handler`. modules that need gateway events (reaction
 roles) receive them from that struct, not by registering listeners themselves.
 
-not implemented yet: `src/modules/{google,voice,reaction_roles,track_upload}/` and their
-commands.
+not implemented yet: `src/modules/{google,voice,track_upload}/` and the nickname, track and
+funny-image commands.
 
 ## commands
 
@@ -44,6 +49,11 @@ authorisation checks the root and then the leaf; the 3 s cooldown is keyed by `p
 commands run in their own task so Drive uploads and voice lookups cannot stall the gateway
 event loop. unlike the TypeScript bot, shutdown does not wait for a command that is still
 running.
+
+options and autocomplete are part of `Command`; the dispatcher answers autocomplete requests
+with no choices on denial or failure, matching the TypeScript behaviour. collectors (serenity
+`collector` feature) drive the `/rr` wizard: every rendered control gets a session-scoped
+custom id, and waiting only accepts ids from the latest render.
 
 ## lifecycle
 
@@ -112,8 +122,13 @@ name), events stay one handler per Discord event.
   first send/edit then surfaces any permission error.
 - `channels.music` stays in stored data for compatibility even though the dashboard is not
   ported; the level system only requires `scoreboard` to differ from it.
-- an empty command registry skips registration instead of failing startup, so a partially
-  ported build cannot wipe the commands of a bot that shares the Discord application.
+- an empty command registry skips registration; a non-empty one overwrites the application's
+  whole command list, so do not point a partial port at a live application.
+- reaction-role wizard embeds are validated from the parts the bot builds rather than by
+  round-tripping discord.js embed builders. when syncing an existing message, the supported
+  embed fields are re-sent; `timestamp` and `url` are not preserved.
+- the per-configuration promise queue from `wizard.ts` is not ported: storage serialises
+  mutations per dataset key, which gives the same ordering guarantee for these updates.
 
 - music dashboard and its `music` channel handling are not ported. the `music` key stays in
   existing `channels` data so the TypeScript bot can still read the same row set.

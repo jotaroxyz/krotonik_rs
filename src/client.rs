@@ -104,10 +104,10 @@ impl EventHandler for Handler {
                 let app = self.app.clone();
                 tokio::spawn(async move { dispatch::handle(app, ctx, command).await });
             }
-            Interaction::Autocomplete(command) => root().scope("interactionCreate").debug(format!(
-                "Autocomplete is not implemented yet: {}",
-                command.data.name
-            )),
+            Interaction::Autocomplete(command) => {
+                let app = self.app.clone();
+                tokio::spawn(async move { dispatch::handle_autocomplete(app, ctx, command).await });
+            }
             Interaction::Component(component) => root()
                 .scope("interactionCreate")
                 .debug(format!("Unhandled component: {}", component.data.custom_id)),

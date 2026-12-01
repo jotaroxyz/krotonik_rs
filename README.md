@@ -12,13 +12,19 @@ same MariaDB schema, same commands, same datasets. the music dashboard is intent
 | Discord client, presence, module registry, gateway events | ported |
 | slash command registry and interaction dispatch | ported |
 | level system and `/level` | ported |
-| reaction roles, nicknames | pending |
+| reaction roles and `/rr` | ported |
+| nicknames | pending |
 | Google Drive | pending |
 | voice playback (songbird, no dashboard) | pending |
 
-`/level` is the first ported command. the level system needs `channels.scoreboard` configured
-and distinct from `channels.music`; it tracks message XP, voice minutes and maintains the
-leaderboard message.
+ported commands: `/level` and `/rr` (create/list/delete/add/remove). the level system needs
+`channels.scoreboard` configured and distinct from `channels.music`; it tracks message XP, voice
+minutes and maintains the leaderboard message. `/rr create` is an interactive wizard
+(buttons, role/string selects, modals) whose component ids expire with the session.
+
+**warning:** registration overwrites the application's command list. running this build against
+an application that still serves unported commands (nicknames, add/funny) removes them. use a
+separate application while the port is incomplete.
 see [docs/architecture.md](docs/architecture.md) for the layout and the porting map.
 
 ## prerequisites

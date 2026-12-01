@@ -53,7 +53,10 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let commands = match Commands::new(vec![commands::level::command()]) {
+    let commands = match Commands::new(vec![
+        commands::level::command(),
+        commands::reaction_roles::command(),
+    ]) {
         Ok(commands) => commands,
         Err(error) => {
             log.error_with("Invalid command registry", &error);

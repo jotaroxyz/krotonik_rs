@@ -6,6 +6,7 @@
 
 pub mod dispatch;
 pub mod level;
+pub mod reaction_roles;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -14,8 +15,8 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use serenity::all::{
-    Command as DiscordCommand, CommandInteraction, CommandOptionType, CreateCommand,
-    CreateCommandOption, GuildId, Permissions,
+    Command as DiscordCommand, CommandDataOption, CommandDataOptionValue, CommandInteraction,
+    CommandOptionType, CreateCommand, CreateCommandOption, GuildId, Permissions,
 };
 use serenity::client::Context;
 use serenity::http::Http;
@@ -25,6 +26,7 @@ use crate::logger::root;
 
 pub type BoxFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 pub type Run = fn(Context, Arc<App>, CommandInteraction) -> BoxFuture;
+pub type Autocomplete = fn(Context, Arc<App>, CommandInteraction) -> BoxFuture;
 
 pub struct Command {
     pub name: &'static str,
@@ -34,7 +36,9 @@ pub struct Command {
     pub default_member_permissions: Option<Permissions>,
     pub dm_permission: Option<bool>,
     pub subcommands: Vec<Command>,
+    pub options: Vec<CreateCommandOption>,
     pub run: Option<Run>,
+    pub autocomplete: Option<Autocomplete>,
 }
 
 impl Command {
@@ -47,12 +51,24 @@ impl Command {
             default_member_permissions: None,
             dm_permission: None,
             subcommands: Vec::new(),
+            options: Vec::new(),
             run: None,
+            autocomplete: None,
         }
     }
 
     pub fn run(mut self, run: Run) -> Self {
         self.run = Some(run);
+        self
+    }
+
+    pub fn options(mut self, options: Vec<CreateCommandOption>) -> Self {
+        self.options = options;
+        self
+    }
+
+    pub fn autocomplete(mut self, autocomplete: Autocomplete) -> Self {
+        self.autocomplete = Some(autocomplete);
         self
     }
 
@@ -98,7 +114,7 @@ impl Command {
             return Ok(());
         }
 
-        if child || self.run.is_some() {
+        if child || self.run.is_some() || !self.options.is_empty() {
             bail!("Invalid command container: {}", self.name);
         }
         if self.subcommands.len() > 25 {
@@ -121,6 +137,9 @@ impl Command {
         }
         if let Some(allowed) = self.dm_permission {
             command = command.dm_permission(allowed);
+        }
+        for option in &self.options {
+            command = command.add_option(option.clone());
         }
         for subcommand in &self.subcommands {
             command = command.add_option(CreateCommandOption::new(
@@ -202,12 +221,83 @@ pub async fn register(app: &App, http: &Http) -> Result<usize> {
     Ok(count)
 }
 
+/// Options of the selected leaf subcommand (or of the command itself).
+pub fn leaf_options(interaction: &CommandInteraction) -> &[CommandDataOption] {
+    if let Some(CommandDataOption {
+        value: CommandDataOptionValue::SubCommand(options),
+        ..
+    }) = interaction.data.options.first()
+    {
+        return options;
+    }
+    &interaction.data.options
+}
+
+fn find_option<'a>(
+    interaction: &'a CommandInteraction,
+    name: &str,
+) -> Option<&'a CommandDataOption> {
+    leaf_options(interaction)
+        .iter()
+        .find(|option| option.name == name)
+}
+
+pub fn option_string<'a>(interaction: &'a CommandInteraction, name: &str) -> Option<&'a str> {
+    match &find_option(interaction, name)?.value {
+        CommandDataOptionValue::String(value) => Some(value),
+        _ => None,
+    }
+}
+
+pub fn option_bool(interaction: &CommandInteraction, name: &str) -> Option<bool> {
+    match find_option(interaction, name)?.value {
+        CommandDataOptionValue::Boolean(value) => Some(value),
+        _ => None,
+    }
+}
+
+pub fn option_channel(
+    interaction: &CommandInteraction,
+    name: &str,
+) -> Option<serenity::all::ChannelId> {
+    match find_option(interaction, name)?.value {
+        CommandDataOptionValue::Channel(channel) => Some(channel),
+        _ => None,
+    }
+}
+
+pub fn option_role(interaction: &CommandInteraction, name: &str) -> Option<serenity::all::RoleId> {
+    match find_option(interaction, name)?.value {
+        CommandDataOptionValue::Role(role) => Some(role),
+        _ => None,
+    }
+}
+
+/// Value of the option the user is currently typing in an autocomplete interaction.
+pub fn focused_value(interaction: &CommandInteraction) -> Option<&str> {
+    leaf_options(interaction)
+        .iter()
+        .find_map(|option| match &option.value {
+            CommandDataOptionValue::Autocomplete { value, .. } => Some(value.as_str()),
+            _ => None,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn leaf(name: &'static str) -> Command {
         Command::new(name, "description").run(|_, _, _| Box::pin(async { Ok(()) }))
+    }
+
+    #[test]
+    fn leaves_may_carry_options() {
+        let with_options = leaf("track").options(vec![
+            CreateCommandOption::new(CommandOptionType::String, "url", "YouTube video URL")
+                .required(true),
+        ]);
+        assert!(Commands::new(vec![with_options]).is_ok());
     }
 
     #[test]

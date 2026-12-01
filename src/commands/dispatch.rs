@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use serenity::all::{
-    CommandDataOption, CommandDataOptionValue, CommandInteraction, CreateInteractionResponse,
-    CreateInteractionResponseFollowup, CreateInteractionResponseMessage, GuildId, Permissions,
-    UserId,
+    CommandDataOption, CommandDataOptionValue, CommandInteraction, CreateAutocompleteResponse,
+    CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
+    GuildId, Permissions, UserId,
 };
 use serenity::client::Context;
 
@@ -172,12 +172,8 @@ pub async fn handle(app: Arc<App>, ctx: Context, interaction: CommandInteraction
     }
 }
 
-async fn dispatch(app: &Arc<App>, ctx: &Context, interaction: &CommandInteraction) -> Result<()> {
-    let (subcommand, has_group) = selection(interaction);
-    let routed = route(&app.commands, &interaction.data.name, subcommand, has_group)
-        .map_err(|error| anyhow!(error.to_string()))?;
-
-    let actor = Actor {
+fn actor_of(ctx: &Context, interaction: &CommandInteraction) -> Actor {
+    Actor {
         user_id: interaction.user.id,
         guild_id: interaction.guild_id,
         member_permissions: interaction
@@ -187,7 +183,15 @@ async fn dispatch(app: &Arc<App>, ctx: &Context, interaction: &CommandInteractio
         owner_id: interaction
             .guild_id
             .and_then(|guild_id| ctx.cache.guild(guild_id).map(|guild| guild.owner_id)),
-    };
+    }
+}
+
+async fn dispatch(app: &Arc<App>, ctx: &Context, interaction: &CommandInteraction) -> Result<()> {
+    let (subcommand, has_group) = selection(interaction);
+    let routed = route(&app.commands, &interaction.data.name, subcommand, has_group)
+        .map_err(|error| anyhow!(error.to_string()))?;
+
+    let actor = actor_of(ctx, interaction);
     if let Some(message) = denial(&actor, routed.root, routed.leaf) {
         reply_ephemeral(ctx, interaction, message).await;
         return Ok(());
@@ -226,6 +230,38 @@ async fn dispatch(app: &Arc<App>, ctx: &Context, interaction: &CommandInteractio
             .unwrap_or_default()
     ));
     run(ctx.clone(), app.clone(), interaction.clone()).await
+}
+
+/// Autocomplete: denials and unknown commands answer with no choices, matching the TypeScript
+/// dispatcher, instead of surfacing an error to the user.
+pub async fn handle_autocomplete(app: Arc<App>, ctx: Context, interaction: CommandInteraction) {
+    let (subcommand, has_group) = selection(&interaction);
+    let allowed = route(&app.commands, &interaction.data.name, subcommand, has_group)
+        .ok()
+        .filter(|routed| denial(&actor_of(&ctx, &interaction), routed.root, routed.leaf).is_none())
+        .and_then(|routed| routed.leaf.autocomplete);
+    if let Some(autocomplete) = allowed {
+        if let Err(error) = autocomplete(ctx.clone(), app, interaction.clone()).await {
+            root().scope("interactionCreate").error_with(
+                format!("Error in autocomplete for {}", interaction.data.name),
+                &error,
+            );
+            respond_no_choices(&ctx, &interaction).await;
+        }
+    } else {
+        respond_no_choices(&ctx, &interaction).await;
+    }
+}
+
+async fn respond_no_choices(ctx: &Context, interaction: &CommandInteraction) {
+    let _ = interaction
+        .create_response(
+            &ctx.http,
+            CreateInteractionResponse::Autocomplete(
+                CreateAutocompleteResponse::new().set_choices(Vec::new()),
+            ),
+        )
+        .await;
 }
 
 /// Ephemeral reply that falls back to a follow-up when the interaction is already acknowledged.
