@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use serenity::all::{
-    ActivityData, Client, Context, CreateMessage, EventHandler, GatewayIntents, Guild, Member,
-    OnlineStatus, Ready, UnavailableGuild,
+    ActivityData, Client, Context, CreateMessage, EventHandler, GatewayIntents, Guild, Interaction,
+    Member, OnlineStatus, Ready, UnavailableGuild,
 };
 use serenity::async_trait;
 use tokio::sync::oneshot;
 
 use crate::app::App;
+use crate::commands::{self, dispatch};
 use crate::config::{ActivityType, Status};
 use crate::logger::root;
 use crate::modules::BotContext;
@@ -81,12 +82,40 @@ impl EventHandler for Handler {
         log.info(format!("Serving {} guild(s)", ready.guilds.len()));
 
         let bot = BotContext::new(self.app.clone(), ctx.http.clone());
-        match self.app.modules.initialize(&bot, true).await {
-            Ok(()) => self.signal_ready(Ok(())),
+        if let Err(error) = self.app.modules.initialize(&bot, true).await {
+            log.error_with("Failed to initialize post-ready modules", &error);
+            self.signal_ready(Err(error.to_string()));
+            return;
+        }
+        match commands::register(&self.app, &ctx.http).await {
+            Ok(_) => self.signal_ready(Ok(())),
             Err(error) => {
-                log.error_with("Failed to initialize post-ready modules", &error);
+                log.error_with("Failed to register commands", &error);
                 self.signal_ready(Err(error.to_string()));
             }
+        }
+    }
+
+    async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        match interaction {
+            Interaction::Command(command) => {
+                // Commands run in their own task: Drive uploads and voice lookups must not
+                // stall the gateway's event loop.
+                let app = self.app.clone();
+                tokio::spawn(async move { dispatch::handle(app, ctx, command).await });
+            }
+            Interaction::Autocomplete(command) => root().scope("interactionCreate").debug(format!(
+                "Autocomplete is not implemented yet: {}",
+                command.data.name
+            )),
+            Interaction::Component(component) => root()
+                .scope("interactionCreate")
+                .debug(format!("Unhandled component: {}", component.data.custom_id)),
+            Interaction::Modal(modal) => root()
+                .scope("interactionCreate")
+                .debug(format!("Unhandled modal: {}", modal.data.custom_id)),
+            Interaction::Ping(_) => {}
+            _ => {}
         }
     }
 

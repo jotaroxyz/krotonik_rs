@@ -10,12 +10,13 @@ same MariaDB schema, same commands, same datasets. the music dashboard is intent
 | config, logger, MariaDB storage | ported |
 | legacy JSON import | ported |
 | Discord client, presence, module registry, gateway events | ported |
-| slash commands and interaction dispatch | pending |
+| slash command registry and interaction dispatch | ported |
 | level system, reaction roles, nicknames | pending |
 | Google Drive | pending |
 | voice playback (songbird, no dashboard) | pending |
 
-the bot connects to Discord and keeps its presence, but registers no application commands yet.
+the bot connects to Discord and keeps its presence. there are no commands yet, so registration
+is skipped (a partially ported build never clears a running bot's commands).
 see [docs/architecture.md](docs/architecture.md) for the layout and the porting map.
 
 ## prerequisites

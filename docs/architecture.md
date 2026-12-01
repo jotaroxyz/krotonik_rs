@@ -20,13 +20,27 @@ Rust types replace the dynamic layers; where a constraint was runtime-only in Ty
 | `src/modules/storage.rs` | `src/modules/storage/index.ts` | storage as a module |
 | `src/client.rs` | `src/index.ts`, `src/events/*` | client build, intents, presence, gateway events |
 | `src/main.rs` | `src/index.ts` | startup, lifecycle, signal/failure shutdown |
+| `src/commands/mod.rs` | `src/handlers/commands.ts`, `src/types/index.ts` | metadata contract, validation, registration |
+| `src/commands/dispatch.rs` | `src/events/interactionCreate.ts` | routing, owner/permission checks, cooldowns, ephemeral replies |
 
 serenity's `EventHandler` is a single struct rather than one listener per event, so
 `src/events/*` becomes methods on `client::Handler`. modules that need gateway events (reaction
 roles) receive them from that struct, not by registering listeners themselves.
 
-not implemented yet: `src/modules/{google,voice,level_system,reaction_roles,track_upload}/`,
-`src/commands/`, interaction dispatch/authorisation/cooldowns.
+not implemented yet: `src/modules/{google,voice,level_system,reaction_roles,track_upload}/` and
+the commands themselves (the registry is empty until they are ported).
+
+## commands
+
+`Command` mirrors the TypeScript metadata: `owner_only`, `member_permissions`,
+`default_member_permissions`, `dm_permission`, `subcommands`, `run`. validation rejects bad
+names/descriptions, containers without subcommands, nested containers, duplicate names and
+leaves without a handler. `dispatch::route` resolves a leaf exactly once (no root fallback);
+authorisation checks the root and then the leaf; the 3 s cooldown is keyed by `path-user`.
+
+commands run in their own task so Drive uploads and voice lookups cannot stall the gateway
+event loop. unlike the TypeScript bot, shutdown does not wait for a command that is still
+running.
 
 ## lifecycle
 
@@ -87,6 +101,8 @@ name), events stay one handler per Discord event.
 - discord.js `debug`/`warn`/`error` client events have no serenity equivalent; the gateway
   reports transport failures through the start result and shard lifecycle instead.
 - owner display metadata is not refreshed yet (it is only used by embeds, which are not ported).
+- an empty command registry skips registration instead of failing startup, so a partially
+  ported build cannot wipe the commands of a bot that shares the Discord application.
 
 - music dashboard and its `music` channel handling are not ported. the `music` key stays in
   existing `channels` data so the TypeScript bot can still read the same row set.

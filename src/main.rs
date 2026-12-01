@@ -2,6 +2,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use krotonik::app::App;
+use krotonik::commands::Commands;
 use krotonik::modules::{self, BotContext, Modules};
 use krotonik::{client, config, logger, storage};
 
@@ -40,7 +41,14 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let app = Arc::new(App::new(config, Arc::new(modules)));
+    let commands = match Commands::new(Vec::new()) {
+        Ok(commands) => commands,
+        Err(error) => {
+            log.error_with("Invalid command registry", &error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let app = Arc::new(App::new(config, Arc::new(modules), commands));
 
     // a latched storage failure requests shutdown through the same path as a signal.
     let (failure_tx, mut failure_rx) = tokio::sync::mpsc::channel::<()>(1);
