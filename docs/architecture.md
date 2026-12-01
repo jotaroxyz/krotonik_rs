@@ -91,8 +91,10 @@ commands run in their own task so Drive uploads and voice lookups cannot stall t
 event loop. unlike the TypeScript bot, shutdown does not wait for a command that is still
 running.
 
-options and autocomplete are part of `Command`; the dispatcher answers autocomplete requests
-with no choices on denial or failure, matching the TypeScript behaviour. collectors (serenity
+options and autocomplete are part of `Command`; subcommand options are nested into the
+registered subcommand (a missing nesting silently strips every parameter from slash commands).
+the dispatcher answers autocomplete requests with no choices on denial or failure, matching the
+TypeScript behaviour. collectors (serenity
 `collector` feature) drive the `/rr` wizard: every rendered control gets a session-scoped
 custom id, and waiting only accepts ids from the latest render.
 
@@ -112,6 +114,12 @@ mirrors `src/index.ts`:
 serenity has one event handler, so modules that need gateway events implement `GatewayEvents`
 and subscribe through `App::subscribe` during initialization. modules also publish services
 through `App::provide`; commands look them up by type (`App::service::<LevelSystem>()`).
+
+serenity dispatches gateway events sequentially and awaits the handler, so every handler only
+enqueues: message/voice/reaction/member-join work runs on spawned tasks, and interactions already
+run on their own task. reaction role jobs are queued per (guild, user) so a role change never
+stalls other events while add/remove order is preserved; a worker retires after 30 idle seconds
+and re-dispatches a job that arrived during retirement.
 
 ## storage
 
@@ -172,6 +180,8 @@ name), events stay one handler per Discord event.
   embed fields are re-sent; `timestamp` and `url` are not preserved.
 - the per-configuration promise queue from `wizard.ts` is not ported: storage serialises
   mutations per dataset key, which gives the same ordering guarantee for these updates.
+- shutdown does not wait for detached gateway-event tasks (message, voice, reaction, join). the
+  work is idempotent and the affected modules are stopped first.
 - the nickname word pool drops one slur from `cringe_nicknamer.ts`. nickname generation is
   otherwise unchanged (same patterns, optional suffix, 32-unit truncation, 750 ms pacing).
 - clearing a nickname sends an empty nickname because serenity's `EditMember` cannot express

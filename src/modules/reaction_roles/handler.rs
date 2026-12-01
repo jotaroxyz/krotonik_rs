@@ -11,7 +11,7 @@ use anyhow::Result;
 use serenity::all::{GuildId, Member, Permissions, Reaction, ReactionType, RoleId, UserId};
 use serenity::cache::Cache;
 use serenity::http::Http;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc;
 
 use super::emoji::parse_emoji;
 use crate::logger::root;
@@ -19,14 +19,25 @@ use crate::modules::{BotContext, GatewayEvents, Module};
 use crate::storage::{self, Key, ReactionRoleMessage, Value};
 
 const DEADLINE: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_secs(30);
 
-type UserQueue = Arc<AsyncMutex<()>>;
-type Queues = HashMap<(GuildId, UserId), UserQueue>;
+type QueueKey = (GuildId, UserId);
 
-pub struct ReactionRolesHandler {
+struct Job {
+    reaction: Reaction,
+    add: bool,
+}
+
+/// Reaction handling runs on per-(guild, user) workers: the gateway handler only enqueues, so a
+/// role change never stalls other events, and jobs for one user keep their arrival order.
+struct Inner {
     http: std::sync::OnceLock<Arc<Http>>,
     cache: std::sync::OnceLock<Arc<Cache>>,
-    queues: Mutex<Queues>,
+    queues: Mutex<HashMap<QueueKey, mpsc::UnboundedSender<Job>>>,
+}
+
+pub struct ReactionRolesHandler {
+    inner: Arc<Inner>,
 }
 
 #[derive(Clone, Copy)]
@@ -45,17 +56,21 @@ impl Default for ReactionRolesHandler {
 impl ReactionRolesHandler {
     pub fn new() -> Self {
         Self {
-            http: std::sync::OnceLock::new(),
-            cache: std::sync::OnceLock::new(),
-            queues: Mutex::new(HashMap::new()),
+            inner: Arc::new(Inner {
+                http: std::sync::OnceLock::new(),
+                cache: std::sync::OnceLock::new(),
+                queues: Mutex::new(HashMap::new()),
+            }),
         }
     }
 
     pub fn attach(&self, ctx: &BotContext) {
-        let _ = self.http.set(ctx.http.clone());
-        let _ = self.cache.set(ctx.cache.clone());
+        let _ = self.inner.http.set(ctx.http.clone());
+        let _ = self.inner.cache.set(ctx.cache.clone());
     }
+}
 
+impl Inner {
     fn http(&self) -> Option<Arc<Http>> {
         self.http.get().cloned()
     }
@@ -64,45 +79,79 @@ impl ReactionRolesHandler {
         self.cache.get().cloned()
     }
 
-    async fn enqueue(&self, reaction: &Reaction, add: bool) {
+    /// Enqueueing happens under the queue lock so a worker that retires cannot drop a job.
+    fn enqueue(self: &Arc<Self>, reaction: &Reaction, add: bool) {
         let Some(user_id) = reaction.user_id else {
             return;
         };
         let Some(guild_id) = reaction.guild_id else {
             return;
         };
-        if self.is_bot(user_id, reaction).await {
-            return;
-        }
-
-        let key = (guild_id, user_id);
-        let lock = {
-            let mut queues = self
-                .queues
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            queues
-                .entry(key)
-                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone()
-        };
-        let guard = lock.lock().await;
-        if let Err(error) = self.apply(reaction, user_id, guild_id, add).await {
-            root().scope("reaction-roles").error_with(
-                format!("Failed to handle reaction role for {user_id}"),
-                &error,
-            );
-        }
-        drop(guard);
+        let key: QueueKey = (guild_id, user_id);
         let mut queues = self
             .queues
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if Arc::strong_count(&lock) == 1 {
-            queues.remove(&key);
-        }
+        let sender = match queues.get(&key) {
+            Some(sender) => sender.clone(),
+            None => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                let worker = self.clone();
+                let worker_tx = tx.clone();
+                tokio::spawn(async move { worker.worker(key, rx, worker_tx).await });
+                queues.insert(key, tx.clone());
+                tx
+            }
+        };
+        let _ = sender.send(Job {
+            reaction: reaction.clone(),
+            add,
+        });
     }
 
+    async fn worker(
+        self: Arc<Self>,
+        key: QueueKey,
+        mut rx: mpsc::UnboundedReceiver<Job>,
+        sender: mpsc::UnboundedSender<Job>,
+    ) {
+        loop {
+            let job = match tokio::time::timeout(IDLE, rx.recv()).await {
+                Ok(Some(job)) => job,
+                Ok(None) => break,
+                Err(_) => {
+                    // retire, but re-dispatch a job that slipped in under the lock.
+                    let mut queues = self
+                        .queues
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if queues
+                        .get(&key)
+                        .is_some_and(|current| current.same_channel(&sender))
+                    {
+                        queues.remove(&key);
+                    }
+                    drop(queues);
+                    if let Ok(job) = rx.try_recv() {
+                        self.enqueue(&job.reaction, job.add);
+                    }
+                    return;
+                }
+            };
+            if self.is_bot(key.1, &job.reaction).await {
+                continue;
+            }
+            if let Err(error) = self.apply(&job.reaction, key.1, key.0, job.add).await {
+                root().scope("reaction-roles").error_with(
+                    format!("Failed to handle reaction role for {}", key.1),
+                    &error,
+                );
+            }
+        }
+    }
+}
+
+impl Inner {
     async fn is_bot(&self, user_id: UserId, reaction: &Reaction) -> bool {
         if let Some(member) = &reaction.member {
             return member.user.bot;
@@ -284,11 +333,11 @@ fn reaction_emoji_string(emoji: &ReactionType) -> String {
 #[serenity::async_trait]
 impl GatewayEvents for ReactionRolesHandler {
     async fn reaction_add(&self, reaction: &Reaction) {
-        self.enqueue(reaction, true).await;
+        self.inner.enqueue(reaction, true);
     }
 
     async fn reaction_remove(&self, reaction: &Reaction) {
-        self.enqueue(reaction, false).await;
+        self.inner.enqueue(reaction, false);
     }
 }
 

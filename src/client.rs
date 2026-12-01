@@ -128,28 +128,42 @@ impl EventHandler for Handler {
         }
     }
 
+    // Gateway handlers only enqueue work: awaiting a slow hook inline would stall every later
+    // event on the shard (serenity dispatches events sequentially).
     async fn message(&self, _ctx: Context, message: Message) {
-        for hook in self.app.hooks().await {
-            hook.message(&message).await;
-        }
+        let hooks = self.app.hooks().await;
+        tokio::spawn(async move {
+            for hook in hooks {
+                hook.message(&message).await;
+            }
+        });
     }
 
     async fn voice_state_update(&self, _ctx: Context, old: Option<VoiceState>, new: VoiceState) {
-        for hook in self.app.hooks().await {
-            hook.voice_state_update(old.as_ref(), &new).await;
-        }
+        let hooks = self.app.hooks().await;
+        tokio::spawn(async move {
+            for hook in hooks {
+                hook.voice_state_update(old.as_ref(), &new).await;
+            }
+        });
     }
 
     async fn reaction_add(&self, _ctx: Context, add_reaction: Reaction) {
-        for hook in self.app.hooks().await {
-            hook.reaction_add(&add_reaction).await;
-        }
+        let hooks = self.app.hooks().await;
+        tokio::spawn(async move {
+            for hook in hooks {
+                hook.reaction_add(&add_reaction).await;
+            }
+        });
     }
 
     async fn reaction_remove(&self, _ctx: Context, removed_reaction: Reaction) {
-        for hook in self.app.hooks().await {
-            hook.reaction_remove(&removed_reaction).await;
-        }
+        let hooks = self.app.hooks().await;
+        tokio::spawn(async move {
+            for hook in hooks {
+                hook.reaction_remove(&removed_reaction).await;
+            }
+        });
     }
 
     async fn guild_create(&self, ctx: Context, guild: Guild, is_new: Option<bool>) {
@@ -184,40 +198,44 @@ impl EventHandler for Handler {
     }
 
     async fn guild_member_addition(&self, ctx: Context, member: Member) {
-        let log = root().scope("guildMemberAdd");
-        let name = member
-            .user
-            .global_name
-            .clone()
-            .unwrap_or_else(|| member.user.name.clone());
-        log.info(format!("New guild member: {name} ({})", member.user.id));
+        tokio::spawn(async move { welcome(&ctx, &member).await });
+    }
+}
 
-        let channels = match storage::get(Key::Channels).await {
-            Ok(Some(Value::Map(channels))) => channels,
-            Ok(_) => return,
-            Err(error) => {
-                log.error_with("Failed to read channels for welcome message", error);
-                return;
-            }
-        };
-        let (Some(welcome), Some(verify)) = (channels.get("welcome"), channels.get("verify"))
-        else {
-            return;
-        };
-        let Ok(welcome) = welcome.parse::<u64>() else {
-            return;
-        };
+/// Welcome message for a joining member; runs off the gateway task.
+async fn welcome(ctx: &Context, member: &Member) {
+    let log = root().scope("guildMemberAdd");
+    let name = member
+        .user
+        .global_name
+        .clone()
+        .unwrap_or_else(|| member.user.name.clone());
+    log.info(format!("New guild member: {name} ({})", member.user.id));
 
-        let content = format!(
-            "Witom cie <@{}> bardzo serdecznie! Obczaj <#{}>",
-            member.user.id, verify
-        );
-        if let Err(error) = serenity::model::id::ChannelId::new(welcome)
-            .send_message(&ctx.http, CreateMessage::new().content(content))
-            .await
-        {
-            log.error_with("Failed to send welcome message", &error);
+    let channels = match storage::get(Key::Channels).await {
+        Ok(Some(Value::Map(channels))) => channels,
+        Ok(_) => return,
+        Err(error) => {
+            log.error_with("Failed to read channels for welcome message", error);
+            return;
         }
+    };
+    let (Some(welcome), Some(verify)) = (channels.get("welcome"), channels.get("verify")) else {
+        return;
+    };
+    let Ok(welcome) = welcome.parse::<u64>() else {
+        return;
+    };
+
+    let content = format!(
+        "Witom cie <@{}> bardzo serdecznie! Obczaj <#{}>",
+        member.user.id, verify
+    );
+    if let Err(error) = serenity::model::id::ChannelId::new(welcome)
+        .send_message(&ctx.http, CreateMessage::new().content(content))
+        .await
+    {
+        log.error_with("Failed to send welcome message", &error);
     }
 }
 
