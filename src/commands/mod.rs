@@ -35,7 +35,6 @@ pub struct Command {
     pub description: &'static str,
     pub owner_only: bool,
     pub member_permissions: Option<Permissions>,
-    pub default_member_permissions: Option<Permissions>,
     pub dm_permission: Option<bool>,
     pub subcommands: Vec<Command>,
     pub options: Vec<CreateCommandOption>,
@@ -50,7 +49,6 @@ impl Command {
             description,
             owner_only: false,
             member_permissions: None,
-            default_member_permissions: None,
             dm_permission: None,
             subcommands: Vec::new(),
             options: Vec::new(),
@@ -134,9 +132,6 @@ impl Command {
 
     fn to_create_command(&self) -> CreateCommand {
         let mut command = CreateCommand::new(self.name).description(self.description);
-        if let Some(permissions) = self.default_member_permissions {
-            command = command.default_member_permissions(permissions);
-        }
         if let Some(allowed) = self.dm_permission {
             command = command.dm_permission(allowed);
         }
@@ -181,10 +176,6 @@ impl Commands {
 
     pub fn is_empty(&self) -> bool {
         self.roots.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.roots.len()
     }
 }
 
@@ -355,7 +346,7 @@ mod tests {
             Command::new("nick", "Change nicknames").subcommands(vec![leaf("self"), leaf("all")]),
         ])
         .expect("valid registry");
-        assert_eq!(commands.len(), 2);
+        assert_eq!(commands.roots.len(), 2);
         assert!(commands.get("level").is_some());
         assert!(commands.get("missing").is_none());
     }

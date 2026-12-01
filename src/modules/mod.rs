@@ -129,13 +129,6 @@ impl Modules {
         })
     }
 
-    pub fn names(&self) -> Vec<String> {
-        self.ordered
-            .iter()
-            .map(|module| module.name().to_string())
-            .collect()
-    }
-
     fn is_initialized(&self, name: &str) -> bool {
         self.initialized
             .lock()

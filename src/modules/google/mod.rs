@@ -2,13 +2,12 @@
 //!
 //! Port of `src/modules/google/index.ts` onto a small Drive REST client. A generated Drive
 //! crate would add indirection without improving on what this module needs: bounded requests,
-//! cancellation on shutdown, a recursively discovered snapshot, streaming media with suffix
-//! range validation, resumable uploads and a trash guard that refuses the root.
+//! cancellation on shutdown, a recursively discovered snapshot, streaming media and resumable
+//! uploads.
 //!
 //! The root folder is a source constant, exactly like the TypeScript bot.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,7 +16,6 @@ use indexmap::{IndexMap, IndexSet};
 use serde::Deserialize;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
-use tokio_util::io::ReaderStream;
 
 use crate::logger::root;
 use crate::modules::{BotContext, Module};
@@ -29,10 +27,8 @@ const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(120);
 const SYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
-const SUFFIX_LIMIT: u64 = 64 * 1024;
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
-const ENTRY_FIELDS: &str = "id,name,mimeType,size,md5Checksum,parents,trashed";
 
 #[derive(Deserialize)]
 struct ApiFile {
@@ -40,11 +36,6 @@ struct ApiFile {
     name: Option<String>,
     #[serde(rename = "mimeType")]
     mime_type: Option<String>,
-    size: Option<String>,
-    #[serde(rename = "md5Checksum")]
-    md5_checksum: Option<String>,
-    parents: Option<Vec<String>>,
-    trashed: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -64,31 +55,6 @@ struct UploadedFile {
 pub struct DriveFile {
     pub id: String,
     pub name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DriveEntry {
-    pub id: String,
-    pub name: Option<String>,
-    pub mime_type: Option<String>,
-    pub size: Option<String>,
-    pub md5_checksum: Option<String>,
-    pub parents: Option<Vec<String>>,
-    pub trashed: Option<bool>,
-}
-
-impl From<ApiFile> for DriveEntry {
-    fn from(file: ApiFile) -> Self {
-        Self {
-            id: file.id.unwrap_or_default(),
-            name: file.name,
-            mime_type: file.mime_type,
-            size: file.size,
-            md5_checksum: file.md5_checksum,
-            parents: file.parents,
-            trashed: file.trashed,
-        }
-    }
 }
 
 #[derive(Default, Clone)]
@@ -133,7 +99,6 @@ pub struct Google {
     stop_tx: watch::Sender<bool>,
     stop_rx: watch::Receiver<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    initialized: AtomicBool,
 }
 
 impl Google {
@@ -150,7 +115,6 @@ impl Google {
             stop_tx,
             stop_rx,
             tasks: Mutex::new(Vec::new()),
-            initialized: AtomicBool::new(false),
         }
     }
 
@@ -455,52 +419,6 @@ impl Google {
         Ok(MediaDownload { response })
     }
 
-    /// Fixed-size terminal read used for container metadata; never downloads the whole file.
-    pub async fn read_file_suffix(&self, file_id: &str) -> Result<(Vec<u8>, u64)> {
-        self.ensure_known_file(file_id).await?;
-        let response = self
-            .send(
-                self.http
-                    .get(format!("{API}/files/{file_id}"))
-                    .query(&[("alt", "media")])
-                    .header("Range", format!("bytes=-{SUFFIX_LIMIT}")),
-                REQUEST_TIMEOUT,
-            )
-            .await?;
-        let status = response.status();
-        let content_encoding = response
-            .headers()
-            .get("content-encoding")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("identity")
-            .to_string();
-        let content_range = response
-            .headers()
-            .get("content-range")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
-        let (start, expected) = validate_suffix(
-            status.as_u16(),
-            &content_encoding,
-            &content_range,
-            SUFFIX_LIMIT,
-        )
-        .ok_or_else(|| anyhow!("Invalid Google Drive suffix range"))?;
-        let mut bytes = Vec::with_capacity(expected as usize);
-        let mut response = response;
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len() + chunk.len() > expected as usize {
-                bail!("Google Drive suffix exceeded its byte bound");
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if bytes.len() != expected as usize {
-            bail!("Incomplete Google Drive suffix");
-        }
-        Ok((bytes, start))
-    }
-
     async fn start_upload(
         &self,
         name: &str,
@@ -578,157 +496,6 @@ impl Google {
             .await
     }
 
-    /// Uploads a regular file, bounded by the size observed when it was opened.
-    pub async fn upload_file(
-        &self,
-        local_path: &std::path::Path,
-        name: &str,
-        mime: &str,
-        folder_id: &str,
-    ) -> Result<String> {
-        let folder = self.folder(folder_id).await?;
-        let file = tokio::fs::File::open(local_path).await?;
-        let metadata = file.metadata().await?;
-        if !metadata.is_file() || metadata.len() == 0 {
-            bail!("Expected a nonempty regular file");
-        }
-        let size = metadata.len();
-        let session = self.start_upload(name, mime, &folder, Some(size)).await?;
-        use tokio::io::AsyncReadExt;
-        let body = reqwest::Body::wrap_stream(ReaderStream::new(file.take(size)));
-        self.finish_upload(&session, mime, body, Some(size)).await
-    }
-
-    /// Fresh direct children; never the recursive cache or a drive-wide search.
-    pub async fn list_children(&self, folder_id: &str) -> Result<Vec<DriveEntry>> {
-        let destination = self.folder(folder_id).await?;
-        let deadline = Instant::now() + SCAN_TIMEOUT;
-        let mut entries: IndexMap<String, DriveEntry> = IndexMap::new();
-        let mut tokens: HashSet<String> = HashSet::new();
-        let mut page_token: Option<String> = None;
-        loop {
-            if Instant::now() > deadline {
-                bail!("Google Drive page scan timed out");
-            }
-            let mut request = self.http.get(format!("{API}/files")).query(&[
-                (
-                    "q",
-                    format!("'{destination}' in parents and trashed = false"),
-                ),
-                ("fields", format!("nextPageToken,files({ENTRY_FIELDS})")),
-                ("pageSize", "1000".to_string()),
-            ]);
-            if let Some(token) = &page_token {
-                request = request.query(&[("pageToken", token.clone())]);
-            }
-            let response = self.send(request, REQUEST_TIMEOUT).await?;
-            if !response.status().is_success() {
-                bail!("Google Drive listing failed with {}", response.status());
-            }
-            let page: ListResponse = response
-                .json()
-                .await
-                .map_err(|error| anyhow!("Google Drive listing was invalid: {error}"))?;
-            for file in page.files {
-                let entry = DriveEntry::from(file);
-                if entry.id.is_empty() || entries.contains_key(&entry.id) {
-                    bail!("Missing or duplicate Google file ID");
-                }
-                entries.insert(entry.id.clone(), entry);
-            }
-            page_token = page.next_page_token;
-            match &page_token {
-                Some(token) if !tokens.insert(token.clone()) => {
-                    bail!("Google Drive returned a repeated page token")
-                }
-                Some(_) => {}
-                None => break,
-            }
-        }
-        Ok(entries.into_values().collect())
-    }
-
-    pub async fn get_file_metadata(&self, file_id: &str, folder_id: &str) -> Result<DriveEntry> {
-        let destination = self.folder(folder_id).await?;
-        let response = self
-            .send(
-                self.http
-                    .get(format!("{API}/files/{file_id}"))
-                    .query(&[("fields", ENTRY_FIELDS)]),
-                REQUEST_TIMEOUT,
-            )
-            .await?;
-        if !response.status().is_success() {
-            bail!(
-                "Google Drive metadata request failed with {}",
-                response.status()
-            );
-        }
-        let entry = DriveEntry::from(
-            response
-                .json::<ApiFile>()
-                .await
-                .map_err(|error| anyhow!("Google Drive metadata was invalid: {error}"))?,
-        );
-        if entry.id != file_id
-            || !entry
-                .parents
-                .as_ref()
-                .is_some_and(|parents| parents.iter().any(|parent| parent == &destination))
-        {
-            bail!("Google file parent changed");
-        }
-        Ok(entry)
-    }
-
-    /// Trashes a freshly checked direct file; never deletes permanently or touches the root.
-    pub async fn trash_file(
-        &self,
-        file_id: &str,
-        folder_id: &str,
-        expected: &DriveEntry,
-    ) -> Result<()> {
-        if folder_id == FOLDER_ID {
-            bail!("Refusing to trash from the root folder");
-        }
-        let entry = self.get_file_metadata(file_id, folder_id).await?;
-        if entry.trashed != Some(false)
-            || entry.parents.as_ref().map(Vec::len) != Some(1)
-            || entry
-                .mime_type
-                .as_deref()
-                .is_some_and(|mime| mime.starts_with("application/vnd.google-apps."))
-        {
-            bail!("Not an active regular file");
-        }
-        for (expected, actual) in [
-            (&expected.name, &entry.name),
-            (&expected.mime_type, &entry.mime_type),
-            (&expected.size, &entry.size),
-            (&expected.md5_checksum, &entry.md5_checksum),
-        ] {
-            if expected.is_none() || actual != expected {
-                bail!("Google file changed before trash");
-            }
-        }
-        let response = self
-            .send(
-                self.http
-                    .patch(format!("{API}/files/{file_id}"))
-                    .query(&[("fields", "id")])
-                    .json(&serde_json::json!({ "trashed": true })),
-                REQUEST_TIMEOUT,
-            )
-            .await?;
-        if !response.status().is_success() {
-            bail!(
-                "Google Drive trash request failed with {}",
-                response.status()
-            );
-        }
-        Ok(())
-    }
-
     pub async fn make_public(&self, file_id: &str) -> Result<()> {
         let response = self
             .send(
@@ -765,7 +532,6 @@ impl Google {
 
     pub async fn initialize(self: &Arc<Self>, ctx: &BotContext) -> Result<()> {
         let _ = ctx;
-        self.initialized.store(true, Ordering::SeqCst);
         // a temporary Drive failure must not stop unrelated bot functionality.
         if let Err(error) = self.refresh_files().await {
             root()
@@ -850,28 +616,6 @@ fn collect_subtree(snapshot: &Snapshot, folder_id: &str) -> Option<Vec<DriveFile
         }
     }
     Some(files.into_values().collect())
-}
-
-/// Validates a suffix range response: 206, identity encoding, terminal range and total size.
-fn validate_suffix(
-    status: u16,
-    content_encoding: &str,
-    content_range: &str,
-    limit: u64,
-) -> Option<(u64, u64)> {
-    if status != 206 || !content_encoding.eq_ignore_ascii_case("identity") {
-        return None;
-    }
-    let range = content_range.strip_prefix("bytes ")?;
-    let (span, total) = range.split_once('/')?;
-    let (start, end) = span.split_once('-')?;
-    let start: u64 = start.parse().ok()?;
-    let end: u64 = end.parse().ok()?;
-    let total: u64 = total.parse().ok()?;
-    if total == 0 || end != total - 1 || start != total.saturating_sub(limit) {
-        return None;
-    }
-    Some((start, end - start + 1))
 }
 
 pub struct GoogleModule {
@@ -973,23 +717,5 @@ mod tests {
             get_file_link("abc"),
             "https://drive.google.com/uc?export=view&id=abc"
         );
-    }
-
-    #[test]
-    fn suffix_range_validation() {
-        assert_eq!(
-            validate_suffix(206, "identity", "bytes 100-199/200", 100),
-            Some((100, 100))
-        );
-        // short file: start clamps to zero
-        assert_eq!(
-            validate_suffix(206, "identity", "bytes 0-9/10", 64),
-            Some((0, 10))
-        );
-        assert_eq!(validate_suffix(200, "identity", "bytes 0-9/10", 64), None);
-        assert_eq!(validate_suffix(206, "gzip", "bytes 0-9/10", 64), None);
-        assert_eq!(validate_suffix(206, "identity", "bytes 0-8/10", 64), None);
-        assert_eq!(validate_suffix(206, "identity", "bytes 5-9/10", 64), None);
-        assert_eq!(validate_suffix(206, "identity", "bytes 0-9/0", 64), None);
     }
 }
