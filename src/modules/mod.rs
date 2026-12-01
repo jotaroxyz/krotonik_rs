@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use serenity::all::{Message, VoiceState};
+use serenity::cache::Cache;
 use serenity::{async_trait, http::Http};
 
 use crate::app::App;
@@ -20,12 +22,21 @@ use crate::logger::{self, root};
 pub struct BotContext {
     pub app: Arc<App>,
     pub http: Arc<Http>,
+    pub cache: Arc<Cache>,
 }
 
 impl BotContext {
-    pub fn new(app: Arc<App>, http: Arc<Http>) -> Self {
-        Self { app, http }
+    pub fn new(app: Arc<App>, http: Arc<Http>, cache: Arc<Cache>) -> Self {
+        Self { app, http, cache }
     }
+}
+
+/// Gateway events forwarded to subscribed modules. serenity has one handler struct, so
+/// modules receive events here instead of registering listeners themselves.
+#[async_trait]
+pub trait GatewayEvents: Send + Sync {
+    async fn message(&self, _message: &Message) {}
+    async fn voice_state_update(&self, _old: Option<&VoiceState>, _new: &VoiceState) {}
 }
 
 #[async_trait]

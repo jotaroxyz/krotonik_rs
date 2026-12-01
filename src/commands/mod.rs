@@ -5,6 +5,7 @@
 //! command is registered with Discord globally or in `GUILD_ID`.
 
 pub mod dispatch;
+pub mod level;
 
 use std::collections::HashMap;
 use std::future::Future;

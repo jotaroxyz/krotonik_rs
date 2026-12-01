@@ -22,13 +22,16 @@ Rust types replace the dynamic layers; where a constraint was runtime-only in Ty
 | `src/main.rs` | `src/index.ts` | startup, lifecycle, signal/failure shutdown |
 | `src/commands/mod.rs` | `src/handlers/commands.ts`, `src/types/index.ts` | metadata contract, validation, registration |
 | `src/commands/dispatch.rs` | `src/events/interactionCreate.ts` | routing, owner/permission checks, cooldowns, ephemeral replies |
+| `src/commands/level.rs` | `src/commands/level.ts` | `/level` profile embed |
+| `src/modules/level_system/state.rs` | `src/modules/level_system/state.ts` | level maths, totals, ranking, scoreboard text |
+| `src/modules/level_system/service.rs` | `src/modules/level_system/service.ts` | voice/message tracking, scoreboard, level-up notices |
 
 serenity's `EventHandler` is a single struct rather than one listener per event, so
 `src/events/*` becomes methods on `client::Handler`. modules that need gateway events (reaction
 roles) receive them from that struct, not by registering listeners themselves.
 
-not implemented yet: `src/modules/{google,voice,level_system,reaction_roles,track_upload}/` and
-the commands themselves (the registry is empty until they are ported).
+not implemented yet: `src/modules/{google,voice,reaction_roles,track_upload}/` and their
+commands.
 
 ## commands
 
@@ -54,6 +57,10 @@ mirrors `src/index.ts`:
    startup complete.
 5. on `SIGINT`/`SIGTERM`, a latched storage failure or a gateway exit: shut modules down in
    reverse initialisation order, close the logger sink, close storage, stop the shards, exit.
+
+serenity has one event handler, so modules that need gateway events implement `GatewayEvents`
+and subscribe through `App::subscribe` during initialization. modules also publish services
+through `App::provide`; commands look them up by type (`App::service::<LevelSystem>()`).
 
 ## storage
 
@@ -100,7 +107,11 @@ name), events stay one handler per Discord event.
   streaming activity type, and the bot has none to offer.
 - discord.js `debug`/`warn`/`error` client events have no serenity equivalent; the gateway
   reports transport failures through the start result and shard lifecycle instead.
-- owner display metadata is not refreshed yet (it is only used by embeds, which are not ported).
+- owner display metadata is not fetched yet, so the embed footer has no avatar icon.
+- the level system skips its scoreboard permission pre-check when the guild is not cached; the
+  first send/edit then surfaces any permission error.
+- `channels.music` stays in stored data for compatibility even though the dashboard is not
+  ported; the level system only requires `scoreboard` to differ from it.
 - an empty command registry skips registration instead of failing startup, so a partially
   ported build cannot wipe the commands of a bot that shares the Discord application.
 

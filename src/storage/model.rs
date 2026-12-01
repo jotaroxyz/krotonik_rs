@@ -66,13 +66,13 @@ pub struct ReactionRoleMessage {
     pub created_by: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct LevelTotals {
     pub xp: String,
     pub voice_minutes: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct LevelSystemData {
     pub guild_id: String,
     pub channel_id: String,

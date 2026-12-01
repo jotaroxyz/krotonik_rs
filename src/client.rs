@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serenity::all::{
     ActivityData, Client, Context, CreateMessage, EventHandler, GatewayIntents, Guild, Interaction,
-    Member, OnlineStatus, Ready, UnavailableGuild,
+    Member, Message, OnlineStatus, Ready, UnavailableGuild, VoiceState,
 };
 use serenity::async_trait;
 use tokio::sync::oneshot;
@@ -81,7 +81,7 @@ impl EventHandler for Handler {
         log.info(format!("Bot is ready! Logged in as {}", ready.user.tag()));
         log.info(format!("Serving {} guild(s)", ready.guilds.len()));
 
-        let bot = BotContext::new(self.app.clone(), ctx.http.clone());
+        let bot = BotContext::new(self.app.clone(), ctx.http.clone(), ctx.cache.clone());
         if let Err(error) = self.app.modules.initialize(&bot, true).await {
             log.error_with("Failed to initialize post-ready modules", &error);
             self.signal_ready(Err(error.to_string()));
@@ -116,6 +116,18 @@ impl EventHandler for Handler {
                 .debug(format!("Unhandled modal: {}", modal.data.custom_id)),
             Interaction::Ping(_) => {}
             _ => {}
+        }
+    }
+
+    async fn message(&self, _ctx: Context, message: Message) {
+        for hook in self.app.hooks().await {
+            hook.message(&message).await;
+        }
+    }
+
+    async fn voice_state_update(&self, _ctx: Context, old: Option<VoiceState>, new: VoiceState) {
+        for hook in self.app.hooks().await {
+            hook.voice_state_update(old.as_ref(), &new).await;
         }
     }
 

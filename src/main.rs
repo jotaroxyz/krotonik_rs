@@ -2,7 +2,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use krotonik::app::App;
-use krotonik::commands::Commands;
+use krotonik::commands::{self, Commands};
+use krotonik::modules::level_system::{LevelModule, LevelSystem};
 use krotonik::modules::{self, BotContext, Modules};
 use krotonik::{client, config, logger, storage};
 
@@ -34,14 +35,20 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let modules = match Modules::new(vec![Arc::new(modules::storage::Storage::new(spec))]) {
+    let level = Arc::new(LevelSystem::new(config.guild_id.clone()));
+    let modules = match Modules::new(vec![
+        Arc::new(modules::storage::Storage::new(spec)),
+        Arc::new(LevelModule {
+            service: level.clone(),
+        }),
+    ]) {
         Ok(modules) => modules,
         Err(error) => {
             log.error_with("Failed to build the module registry", &error);
             return ExitCode::FAILURE;
         }
     };
-    let commands = match Commands::new(Vec::new()) {
+    let commands = match Commands::new(vec![commands::level::command()]) {
         Ok(commands) => commands,
         Err(error) => {
             log.error_with("Invalid command registry", &error);
@@ -68,7 +75,7 @@ async fn main() -> ExitCode {
         }
     };
     let shard_manager = client.shard_manager.clone();
-    let bot = BotContext::new(app.clone(), client.http.clone());
+    let bot = BotContext::new(app.clone(), client.http.clone(), client.cache.clone());
 
     if let Err(error) = app.modules.initialize(&bot, false).await {
         log.error_with("Failed to initialize modules", &error);
