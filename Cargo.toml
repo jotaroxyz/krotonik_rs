@@ -21,6 +21,7 @@ serde_json = "1"
 serenity = { version = "0.12.5", default-features = false, features = ["client", "gateway", "http", "model", "cache", "builder", "utils", "collector", "voice", "rustls_backend"] }
 songbird = "0.6.1"
 sqlx = { version = "0.9.1", default-features = false, features = ["mysql", "runtime-tokio", "tls-rustls-ring"] }
+symphonia = { version = "0.5.5", default-features = false, features = ["pcm"] }
 tokio = { version = "1.54.1", features = ["full"] }
 unicode-normalization = "0.1.26"
 url = "2.5.9"
