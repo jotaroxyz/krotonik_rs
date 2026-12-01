@@ -45,7 +45,7 @@ impl LogLevel {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Debug => "DEBUG",
             Self::Info => "INFO",
@@ -278,7 +278,13 @@ fn sanitize(input: &str) -> String {
     out
 }
 
-static ROOT_LEVEL: AtomicU8 = AtomicU8::new(1); // LogLevel::Info
+static ROOT_LEVEL: LazyLock<AtomicU8> = LazyLock::new(|| {
+    let level = std::env::var("LOG_LEVEL")
+        .ok()
+        .and_then(|value| LogLevel::parse(&value))
+        .unwrap_or(LogLevel::Info);
+    AtomicU8::new(level.as_u8())
+});
 
 /// Changes the level used by `root()` and every scope created from it.
 pub fn set_root_level(level: LogLevel) {
@@ -286,14 +292,6 @@ pub fn set_root_level(level: LogLevel) {
 }
 
 fn root_level() -> LogLevel {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let level = std::env::var("LOG_LEVEL")
-            .ok()
-            .and_then(|value| LogLevel::parse(&value))
-            .unwrap_or(LogLevel::Info);
-        ROOT_LEVEL.store(level.as_u8(), Ordering::Relaxed);
-    });
     LogLevel::from_u8(ROOT_LEVEL.load(Ordering::Relaxed))
 }
 

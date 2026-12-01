@@ -582,6 +582,8 @@ struct Current {
     track: Track,
     handle: TrackHandle,
     children: Vec<Child>,
+    logged_progress: bool,
+    logged_status_timeout: bool,
 }
 
 struct State {
@@ -754,7 +756,7 @@ impl Player {
         if self.settle.is_some_and(|until| Instant::now() < until) {
             return;
         }
-        let Some(current) = self.state.current.as_ref() else {
+        let Some(current) = self.state.current.as_mut() else {
             return;
         };
         let handle = current.handle.clone();
@@ -766,14 +768,33 @@ impl Player {
                 if position != self.state.position || paused {
                     self.progress_at = Instant::now();
                 }
+                if !current.logged_progress && !info.position.is_zero() {
+                    current.logged_progress = true;
+                    root().quiet_scope("music").debug(format_args!(
+                        "First playback progress for #{}",
+                        current.track.id
+                    ));
+                }
                 self.state.position = position;
                 if paused != self.state.paused {
                     self.state.paused = paused;
                     self.state.dirty = true;
                 }
             }
-            TrackPoll::TimedOut => {}
+            TrackPoll::TimedOut => {
+                if !current.logged_status_timeout {
+                    current.logged_status_timeout = true;
+                    root().quiet_scope("music").debug(format_args!(
+                        "No playback status for #{} within {}s; keeping the track",
+                        current.track.id,
+                        TRACK_REQUEST_TIMEOUT.as_secs(),
+                    ));
+                }
+            }
             TrackPoll::Finished => {
+                root()
+                    .quiet_scope("music")
+                    .debug(format_args!("Playback ended for #{}", current.track.id));
                 self.end_current();
                 self.state.dirty = true;
                 return;
@@ -806,6 +827,10 @@ impl Player {
             }
         };
         let handle = call.lock().await.play_input(player::input(pipeline.audio));
+        root().quiet_scope("music").debug(format_args!(
+            "Submitted playback pipeline for #{}",
+            track.id
+        ));
         root()
             .scope("music")
             .info(format!("Playing #{} {}", track.id, track.info.title));
@@ -813,6 +838,8 @@ impl Player {
             track,
             handle,
             children: pipeline.children,
+            logged_progress: false,
+            logged_status_timeout: false,
         });
         self.state.position = 0;
         self.state.paused = false;

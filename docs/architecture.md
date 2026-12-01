@@ -273,9 +273,8 @@ optional and each reader treats a missing key as "feature unconfigured":
 
 `cargo test` runs unit tests, mostly on the pure layers: level maths and totals, storage
 validation and URL parsing, command registry validation and routing, embed rendering, emoji
-parsing, and filename/image grouping. There are no integration tests: nothing exercises a live
-gateway, a real database, or the module lifecycle. `storage::*` and the service state machines
-under `modules/*/service.rs` are therefore untested, and storage is global, so it cannot be
-faked without changing its shape.
+parsing, and filename/image grouping. Nothing exercises a live gateway, a real database, or the
+module lifecycle. `storage::*` and the service state machines under `modules/*/service.rs` are
+therefore untested, and storage is global, so it cannot be faked without changing its shape.
 
 Verify a change with `cargo fmt`, `cargo clippy --all-targets`, `cargo test`.

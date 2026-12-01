@@ -28,10 +28,13 @@ async fn main() -> ExitCode {
     };
     logger::set_root_level(config.log_level);
     log.info(format!(
-        "Configuration loaded (guild {}, owner {})",
+        "Configuration loaded (guild {}, owner {}, log level {})",
         config.guild_id.as_deref().unwrap_or("global"),
         config.owner_id.as_deref().unwrap_or("unset"),
+        log.level().label(),
     ));
+    log.quiet_scope("app")
+        .debug("Startup debug logging enabled");
 
     let spec = match storage::parse_database_url(&config.database_url) {
         Ok(spec) => spec,
