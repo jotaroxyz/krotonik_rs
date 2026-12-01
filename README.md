@@ -35,13 +35,13 @@ see [docs/architecture.md](docs/architecture.md) for the layout and the porting 
 
 - Rust 1.85+ (edition 2024).
 - a C toolchain. on Windows with the default `x86_64-pc-windows-gnu` host there is no `gcc`
-  preinstalled; `ring` (sqlx TLS) and later `libopus` need one:
+  preinstalled; `ring` (sqlx TLS) needs one:
   `winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT`, then put
   `%LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_*\mingw64\bin`
   on `PATH`.
 - MariaDB 10.11+ (same schema as the TypeScript bot).
 - Google OAuth credentials with Drive access (client id, secret, refresh token). Drive uploads
-  and voice playback use the configured subfolders.
+  use the configured subfolders.
 
 ## setup
 
