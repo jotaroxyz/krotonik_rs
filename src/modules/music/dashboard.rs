@@ -135,12 +135,12 @@ pub fn render(view: &View) -> (Vec<CreateEmbed>, Vec<CreateActionRow>) {
         queue = queue.description("Queue is empty");
     } else {
         let mut description = String::new();
-        for item in &view.queue {
+        for (index, item) in view.queue.iter().enumerate() {
             let duration = item
                 .duration
                 .map(|duration| format!(" · {}", clock(duration)))
                 .unwrap_or_default();
-            let line = format!("`#{}` **{}{duration}**\n", item.id, item.title);
+            let line = format!("`#{}` **{}{duration}**\n", index + 1, item.title);
             if description.len() + line.len() > DESCRIPTION_LIMIT {
                 description.push('…');
                 break;
@@ -180,9 +180,10 @@ fn controls(view: &View) -> Vec<CreateActionRow> {
             .queue
             .iter()
             .take(REMOVE_OPTIONS)
-            .map(|item| {
+            .enumerate()
+            .map(|(index, item)| {
                 CreateSelectMenuOption::new(
-                    clip(&format!("#{} {}", item.id, item.title), 100),
+                    clip(&format!("#{} {}", index + 1, item.title), 100),
                     item.id.to_string(),
                 )
             })
@@ -297,31 +298,59 @@ mod tests {
         assert_eq!(rows.len(), 1);
     }
 
-    #[test]
-    fn queue_renders_ids_and_adds_the_select_menu() {
-        let mut view = view(Some(track()), false, 10);
-        view.queue = vec![QueueView {
-            id: 7,
-            title: "Next".into(),
-            duration: Some(61),
-        }];
-        let (embeds, rows) = render(&view);
-        let description = json(&embeds[1])["description"]
-            .as_str()
-            .expect("queue description")
-            .to_string();
-        assert!(description.contains("`#7`"), "{description}");
-        assert!(description.contains("1:01"), "{description}");
+    fn assert_queue(view: &View, description: &str, options: &[(&str, &str)]) {
+        let (embeds, rows) = render(view);
+        assert_eq!(json(&embeds[1])["description"], description);
         assert_eq!(rows.len(), 2);
-        assert_eq!(json(&rows[1])["components"][0]["custom_id"], REMOVE);
+        let row = json(&rows[1]);
+        let select = &row["components"][0];
+        assert_eq!(select["custom_id"], REMOVE);
+        let actual = select["options"].as_array().unwrap();
+        assert_eq!(actual.len(), options.len());
+        for (option, &(label, value)) in actual.iter().zip(options) {
+            assert_eq!(option["label"], label);
+            assert_eq!(option["value"], value);
+        }
+    }
 
+    #[test]
+    fn queue_positions_shift_without_changing_select_values() {
+        let mut view = view(None, false, 0);
+        view.queue = [(7, "First"), (9, "Second"), (12, "Third")]
+            .into_iter()
+            .map(|(id, title)| QueueView {
+                id,
+                title: title.into(),
+                duration: Some(61),
+            })
+            .collect();
+        let original = "`#1` **First · 1:01**\n`#2` **Second · 1:01**\n`#3` **Third · 1:01**\n";
+        let original_options = [("#1 First", "7"), ("#2 Second", "9"), ("#3 Third", "12")];
+        assert_queue(&view, original, &original_options);
+
+        let first = view.queue.remove(0);
+        view.current = Some(TrackView {
+            title: first.title.clone(),
+            duration: first.duration,
+            thumbnail: None,
+        });
+        assert_queue(
+            &view,
+            "`#1` **Second · 1:01**\n`#2` **Third · 1:01**\n",
+            &[("#1 Second", "9"), ("#2 Third", "12")],
+        );
+
+        view.current = None;
+        view.queue.insert(0, first);
+        assert_queue(&view, original, &original_options);
+
+        view.queue.remove(1);
         view.hidden = 3;
-        let (embeds, _) = render(&view);
-        let description = json(&embeds[1])["description"]
-            .as_str()
-            .expect("queue description")
-            .to_string();
-        assert!(description.contains("and 3 more"), "{description}");
+        assert_queue(
+            &view,
+            "`#1` **First · 1:01**\n`#2` **Third · 1:01**\n\n…and 3 more",
+            &[("#1 First", "7"), ("#2 Third", "12")],
+        );
     }
 
     #[test]

@@ -185,17 +185,20 @@ track and the dashboard message, so commands and controls only send messages; no
 shared behind locks.
 
 Playback is `yt-dlp -f bestaudio | ffmpeg -f f32le 48k stereo`, wrapped as a non-seekable
-songbird input (only one track plays at a time, so gapless mixing is not a concern). Queue ids
-are process-local and monotonic; each entry resolves title, duration and thumbnail through
-`yt-dlp --dump-single-json` before it is queued.
+songbird input (only one track plays at a time, so gapless mixing is not a concern). Each entry
+resolves title, duration and thumbnail through `yt-dlp --dump-single-json` before it is queued.
+The queue embed and dropdown labels number upcoming tracks from 1, excluding the current track.
+The actor resolves `/music remove id:<number>` by position in the live queue. The dropdown uses
+process-local, monotonic track ids, so a selection won't target a different track when positions
+change within a run. This guarantee does not extend across restarts.
 
 `channels.music` holds one bot message with two embeds ("Now playing" / "Paused" / "Idle", and
 the queue) plus a button row (resume, pause, skip, add) and a select menu that removes a queued
 track. Every control and every `/music` subcommand requires the caller to be connected to
-`channels.voice`. The dashboard updates every 5 s while a track plays, is recreated when deleted,
-and a stale dashboard from a previous run is swept on startup. Initialisation fails when the
-configured channels are missing, wrong-typed, in another guild, or lack the bot permissions;
-missing keys disable the module instead.
+`channels.voice`. The dashboard updates every 5 s while a track plays and is recreated when
+deleted. Startup sweeps stale dashboards from previous runs on a best-effort basis.
+Initialisation fails when the configured channels are missing, wrong-typed, in another guild,
+or lack the bot permissions; missing keys disable the module instead.
 
 ### google drive
 

@@ -8,7 +8,7 @@ pool, and a YouTube music player that stays in the configured voice channel.
 | command | behaviour |
 | --- | --- |
 | `/level` | your live activity profile: XP, level, remaining XP, voice minutes, ranks |
-| `/music play <url>` `/music remove <id>` | queue or drop a YouTube track; `play` answers with the queue id |
+| `/music play <url>` `/music remove id:<number>` | queue a YouTube track or remove an upcoming track by its current queue position |
 | `/music pause` `/music resume` `/music skip` | control the current track |
 | `/rr create` | interactive wizard to build a reaction-role message (buttons, role/string selects, modals); component ids expire with the session |
 | `/rr list` `/rr delete` `/rr add` `/rr remove` | manage stored reaction-role messages |
@@ -21,8 +21,9 @@ tracks message XP and voice minutes and maintains the leaderboard message. `/rr`
 
 The music player needs `channels.voice` and `channels.music`. It joins the voice channel once and
 stays there, renders the dashboard and queue as two embeds in `channels.music`, and only answers
-music controls from members connected to `channels.voice`. Playback shells out to `yt-dlp` and
-`ffmpeg`.
+music controls from members connected to `channels.voice`. Upcoming tracks are numbered from 1,
+excluding the current track. Within a run, a dropdown selection still refers to the same track
+if its position changes. Playback shells out to `yt-dlp` and `ffmpeg`.
 
 **warning:** registration overwrites the application's command list. This build registers six
 roots (`/add`, `/funny_image`, `/level`, `/music`, `/nick`, `/rr`); anything else registered on

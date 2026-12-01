@@ -206,18 +206,28 @@ fn parse_channel(value: &str, name: &str) -> Result<ChannelId> {
     })?))
 }
 
-pub struct Added {
-    pub id: u64,
-    pub title: String,
+enum Removal {
+    Position(i64),
+    TrackId(u64),
+}
+
+impl Removal {
+    fn remove_from(self, queue: &mut VecDeque<Track>) -> Option<Track> {
+        let index = match self {
+            Self::Position(position) => usize::try_from(position).ok()?.checked_sub(1)?,
+            Self::TrackId(id) => queue.iter().position(|track| track.id == id)?,
+        };
+        queue.remove(index)
+    }
 }
 
 enum Command {
     Add {
         info: TrackInfo,
-        reply: oneshot::Sender<u64>,
+        reply: oneshot::Sender<String>,
     },
     Remove {
-        id: u64,
+        removal: Removal,
         reply: oneshot::Sender<Option<String>>,
     },
     Pause {
@@ -300,24 +310,26 @@ impl MusicService {
         service
     }
 
-    pub async fn add(&self, url: &str) -> Result<Added> {
+    pub async fn add(&self, url: &str) -> Result<String> {
         if !ytdlp::is_youtube_url(url) {
             bail!("only YouTube links are supported");
         }
         let info = ytdlp::resolve(url).await?;
-        let title = info.title.clone();
         let (reply, receiver) = oneshot::channel();
         self.sender
             .send(Command::Add { info, reply })
             .map_err(|_| anyhow!("the music player is not running"))?;
-        let id = receiver
+        receiver
             .await
-            .map_err(|_| anyhow!("the music player is not running"))?;
-        Ok(Added { id, title })
+            .map_err(|_| anyhow!("the music player is not running"))
     }
 
-    pub async fn remove(&self, id: u64) -> Option<String> {
-        self.request(|reply| Command::Remove { id, reply })
+    pub async fn remove_at(&self, position: i64) -> Option<String> {
+        self.remove(Removal::Position(position)).await
+    }
+
+    async fn remove(&self, removal: Removal) -> Option<String> {
+        self.request(|reply| Command::Remove { removal, reply })
             .await
             .flatten()
     }
@@ -431,9 +443,9 @@ impl MusicService {
                 }
             }
             dashboard::REMOVE => match selected_track(component) {
-                Some(id) => match self.remove(id).await {
-                    Some(title) => format!("Removed **#{id}** — {title}"),
-                    None => format!("**#{id}** is no longer in the queue."),
+                Some(id) => match self.remove(Removal::TrackId(id)).await {
+                    Some(title) => format!("Removed — {title}"),
+                    None => "That track is no longer in the queue.".to_string(),
                 },
                 None => "Invalid selection.".to_string(),
             },
@@ -466,7 +478,7 @@ impl MusicService {
             )
             .await?;
         let content = match self.add(url).await {
-            Ok(added) => format!("Added **#{}** — {}", added.id, added.title),
+            Ok(title) => format!("Added — {title}"),
             Err(error) => {
                 root()
                     .scope("music")
@@ -898,21 +910,17 @@ impl Player {
             Command::Add { info, reply } => {
                 let id = self.state.next_id;
                 self.state.next_id += 1;
+                let title = info.title.clone();
                 self.state.queue.push_back(Track {
                     id,
                     info,
                     stalls: 0,
                 });
                 self.state.dirty = true;
-                let _ = reply.send(id);
+                let _ = reply.send(title);
             }
-            Command::Remove { id, reply } => {
-                let removed = self
-                    .state
-                    .queue
-                    .iter()
-                    .position(|track| track.id == id)
-                    .and_then(|index| self.state.queue.remove(index));
+            Command::Remove { removal, reply } => {
+                let removed = removal.remove_from(&mut self.state.queue);
                 if removed.is_some() {
                     self.state.dirty = true;
                 }
@@ -1044,6 +1052,53 @@ mod tests {
     use songbird::tracks::ControlError;
 
     use super::*;
+
+    fn queue() -> VecDeque<Track> {
+        [1, 7, 9, 12]
+            .into_iter()
+            .map(|id| Track {
+                id,
+                info: TrackInfo {
+                    url: String::new(),
+                    title: id.to_string(),
+                    duration: None,
+                    thumbnail: None,
+                },
+                stalls: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn removal_by_position_uses_the_live_upcoming_queue() {
+        let mut queue = queue();
+        let current = queue.pop_front().unwrap();
+        for position in [i64::MIN, -1, 0, 4, i64::MAX] {
+            assert!(
+                Removal::Position(position)
+                    .remove_from(&mut queue)
+                    .is_none()
+            );
+        }
+        assert_eq!(queue.len(), 3);
+        assert_eq!(Removal::Position(2).remove_from(&mut queue).unwrap().id, 9);
+        assert_eq!(Removal::Position(1).remove_from(&mut queue).unwrap().id, 7);
+        assert_eq!(queue.front().unwrap().id, 12);
+        assert_eq!(current.id, 1);
+    }
+
+    #[test]
+    fn removal_by_track_id_survives_queue_shifts_and_ignores_stale_ids() {
+        let mut queue = queue();
+        queue.pop_front();
+        Removal::Position(1).remove_from(&mut queue).unwrap();
+        assert_eq!(Removal::TrackId(9).remove_from(&mut queue).unwrap().id, 9);
+        for id in [1, 7, 9] {
+            assert!(Removal::TrackId(id).remove_from(&mut queue).is_none());
+        }
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.front().unwrap().id, 12);
+    }
 
     #[tokio::test]
     async fn elapsed_status_request_does_not_finish_playback() {

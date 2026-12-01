@@ -40,7 +40,7 @@ pub fn command() -> Command {
                     CreateCommandOption::new(
                         CommandOptionType::Integer,
                         "id",
-                        "queue id shown in the dashboard",
+                        "queue position shown in the dashboard",
                     )
                     .required(true)
                     .min_int_value(1),
@@ -76,7 +76,7 @@ async fn play(ctx: Context, app: Arc<App>, interaction: CommandInteraction) -> R
     // yt-dlp resolution takes seconds; defer before awaiting it.
     discord::defer_ephemeral(&ctx, &interaction).await;
     let content = match music.add(url).await {
-        Ok(added) => format!("Added **#{}** — {}", added.id, added.title),
+        Ok(title) => format!("Added — {title}"),
         Err(error) => {
             root()
                 .scope("music")
@@ -137,14 +137,14 @@ async fn remove(ctx: Context, app: Arc<App>, interaction: CommandInteraction) ->
     let Some(music) = allowed(&ctx, &app, &interaction).await else {
         return Ok(());
     };
-    let Some(id) = option_integer(&interaction, "id").and_then(|id| u64::try_from(id).ok()) else {
+    let Some(position) = option_integer(&interaction, "id") else {
         return Ok(());
     };
     // the actor may be busy; acknowledge before waiting for it
     discord::defer_ephemeral(&ctx, &interaction).await;
-    let content = match music.remove(id).await {
-        Some(title) => format!("Removed **#{id}** — {title}"),
-        None => format!("**#{id}** is not in the queue."),
+    let content = match music.remove_at(position).await {
+        Some(title) => format!("Removed **#{position}** — {title}"),
+        None => format!("No upcoming track at queue position {position}."),
     };
     discord::edit_response(&ctx, &interaction, &content).await;
     Ok(())
