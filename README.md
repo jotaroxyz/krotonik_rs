@@ -31,9 +31,49 @@ the same Discord application is removed.
 
 Layout, module lifecycle and design constraints: [docs/architecture.md](docs/architecture.md).
 
+## Docker on Linux
+
+from the repository root, build the image (Linux amd64 or arm64). no credentials are needed to build:
+
+```sh
+docker build -t krotonik .
+```
+
+complete the [database and environment setup](#setup). `--env-file` takes literal `KEY=value`
+lines: don't quote values or use shell expansion. `DATABASE_URL` must point to a reachable
+MariaDB TCP listener. `--network host` shares the Linux host's network, so `localhost` works
+for a local database. no ports need publishing.
+
+connections are unencrypted by default. for a remote database, add `sslaccept=strict` to
+`DATABASE_URL` with `?` for the first option or `&` after an existing option. strict TLS
+verifies that the server certificate matches the database hostname and chains to a public CA
+trusted by SQLx's bundled WebPKI roots.
+
+stop any other bot instance using the same database before starting this one:
+
+```sh
+docker run -d --name krotonik --init --stop-timeout 60 --network host --env-file .env krotonik
+```
+
+```sh
+docker logs --tail 100 krotonik
+docker logs -f krotonik
+```
+
+`Ctrl+C` exits the log follower, not the bot. at the default log level, look for `Startup complete`;
+after startup, `docker stop` sends `SIGINT` for graceful shutdown (`Shutting down...` in the logs).
+
+```sh
+docker stop krotonik
+docker start krotonik
+```
+
+after editing `.env` or rebuilding the image, stop the container, run `docker rm krotonik`,
+then repeat `docker run` above. `docker start` reuses the old environment and image.
+
 ## prerequisites
 
-- Rust 1.85+ (edition 2024).
+- Rust 1.94+ for the locked dependencies (the Docker build uses 1.100.1).
 - a C toolchain. on Windows with the default `x86_64-pc-windows-gnu` host there is no `gcc`
   preinstalled; `ring` (sqlx TLS) needs one:
   `winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT`, then put
@@ -46,17 +86,21 @@ Layout, module lifecycle and design constraints: [docs/architecture.md](docs/arc
 
 ## setup
 
-1. create the schema:
+1. before starting the bot, create a MariaDB database and a bot account with read/write access
+   to it. the schema file only creates tables and constraints. apply it from the repository root
+   if it isn't already installed:
 
    ```sh
-   mariadb <database> < sql/0001_relational_storage.sql
+   mariadb -u schema_admin -p krotonik < sql/0001_relational_storage.sql
    ```
 
-   a database created from this file needs no further migration.
+   replace `schema_admin` with an account allowed to apply the schema and `krotonik` with the
+   database name you created, as needed.
 
-2. copy `.env.example` to `.env` and fill in the values. `GUILD_ID` stays empty for global
+2. copy `.env.example` to `.env` and fill in the [environment variables](#environment). use the
+   database name and bot account credentials in `DATABASE_URL`. leave `GUILD_ID` empty for global
    command registration; the bot then works in any guild it is invited to.
-3. run:
+3. for a native install, run:
 
    ```sh
    cargo run
