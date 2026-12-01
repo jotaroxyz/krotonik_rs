@@ -10,7 +10,7 @@ feature modules that subscribe to gateway events, and a slash-command registry.
 | target | role |
 | --- | --- |
 | `src/main.rs` | the bot: startup, lifecycle, shutdown |
-| `src/bin/import_legacy.rs` | one-shot import of `data/legacy/*.json` into MariaDB |
+| `src/bin/import_legacy.rs` | one-shot import of operator-supplied legacy JSON into MariaDB |
 
 Where things live:
 
@@ -119,8 +119,8 @@ get what they need from the cache, the storage API, or a published service.
 
 ## storage
 
-MariaDB holds every runtime dataset. One row in `StorageKey` owns each dataset; children
-cascade, so replacing a dataset deletes and reinserts within one transaction.
+MariaDB is authoritative for runtime datasets. One row in `StorageKey` owns each dataset;
+children cascade, so replacing a dataset deletes and reinserts within one transaction.
 
 | dataset (`Key`) | tables | `Value` variant |
 | --- | --- | --- |
@@ -269,8 +269,9 @@ optional and each reader treats a missing key as "feature unconfigured":
   their own stopped flag before writing state or sending messages.
 - Datasets are replaced wholesale. Two processes writing the same dataset will each clobber the
   other; the in-process per-key mutex does not help across processes.
-- `import_legacy` replaces the five datasets. It needs only `DATABASE_URL`, and is meant for an
-  empty database with the bot stopped.
+- `cargo run --bin import_legacy -- /path/to/legacy` replaces the five datasets. the repository
+  does not ship snapshots. the importer needs only `DATABASE_URL` and is meant for an empty
+  database with the bot stopped.
 
 ## tests
 

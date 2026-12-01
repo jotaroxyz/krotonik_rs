@@ -1,10 +1,7 @@
-//! Imports the pre-MariaDB JSON datasets (`data/legacy/*.json`) into the relational schema.
-//!
-//! The TypeScript bot migrated these files into MariaDB in 2.0. This importer keeps the
-//! legacy data usable for fresh deployments:
+//! Imports pre-MariaDB JSON datasets from a directory you supply; none ship with the repository.
 //!
 //! ```sh
-//! cargo run --bin import-legacy -- data/legacy
+//! cargo run --bin import_legacy -- /path/to/legacy
 //! ```
 //!
 //! Existing datasets are replaced. Run only against an intentionally empty or disposable
@@ -24,25 +21,25 @@ use krotonik::storage::{
 use serde_json::Map;
 use serde_json::Value as Json;
 
+const USAGE: &str = "usage: import_legacy <directory>";
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    dotenvy::dotenv().ok();
-    let log = root().scope("import-legacy");
-
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args_os().skip(1);
     let directory = match (args.next(), args.next()) {
-        (None, _) => PathBuf::from("data/legacy"),
         (Some(flag), None) if flag == "--help" || flag == "-h" => {
-            println!("usage: import-legacy [directory]  (default: data/legacy)");
+            println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
         (Some(directory), None) => PathBuf::from(directory),
         _ => {
-            log.error("usage: import-legacy [directory]");
+            eprintln!("{USAGE}");
             return ExitCode::FAILURE;
         }
     };
 
+    dotenvy::dotenv().ok();
+    let log = root().scope("import-legacy");
     match run(&directory, &log).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

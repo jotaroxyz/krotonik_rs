@@ -90,16 +90,18 @@ Members and Message Content.
 
 ## data
 
-- the dataset tables (`StorageKey` and its children) hold the live configuration: channel and
-  role ids, reaction-role messages, level totals. every dataset is read and written as a whole.
-- `data/legacy/*.json` is the older JSON persistence, preserved verbatim. import it into a fresh
-  database with:
+MariaDB is authoritative for runtime datasets. the dataset tables (`StorageKey` and its
+children) hold channel and role ids, reaction-role messages, level totals, and other runtime
+configuration. every dataset is read and written as a whole.
 
-  ```sh
-  cargo run --bin import-legacy -- data/legacy
-  ```
+this repository no longer ships legacy JSON snapshots. to import your own, pass the directory
+containing the five JSON files:
 
-  the importer replaces those datasets; run it against an empty database with the bot stopped.
+```sh
+cargo run --bin import_legacy -- /path/to/legacy
+```
+
+the importer replaces those datasets; run it against an empty database with the bot stopped.
 
 ## working on it
 
