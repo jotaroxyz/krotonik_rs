@@ -31,13 +31,30 @@ Rust types replace the dynamic layers; where a constraint was runtime-only in Ty
 | `src/modules/reaction_roles/wizard.rs` | `src/modules/reaction_roles/wizard.ts` | collector-driven interaction wizard |
 | `src/commands/reaction_roles.rs` | `src/commands/reaction_roles.ts` | `/rr create/list/delete/add/remove` |
 | `src/commands/nicknames.rs` | `src/commands/cringe_nicknamer.ts` | `/nick` renames and the nickname generator |
+| `src/modules/google/mod.rs` | `src/modules/google/index.ts` | Drive REST client, snapshot scan, media, uploads, trash guard |
 
 serenity's `EventHandler` is a single struct rather than one listener per event, so
 `src/events/*` becomes methods on `client::Handler`. modules that need gateway events (reaction
 roles) receive them from that struct, not by registering listeners themselves.
 
-not implemented yet: `src/modules/{google,voice,track_upload}/` and the nickname, track and
-funny-image commands.
+not implemented yet: `src/modules/voice/`, track upload and the `add`/`funny_image` commands.
+
+## google drive
+
+the module talks to the Drive REST API through `reqwest` instead of a generated client
+(`google-drive3`): the behaviour that matters here is bounded deadlines, cancellation on
+shutdown, snapshot atomicity, range-validated suffix reads and uploads from an opened file with
+a byte bound. a generated crate adds API churn without helping those.
+
+- the root folder is a source constant; only discovered folders may be referenced.
+- the snapshot is replaced only after a full recursive scan succeeds; concurrent refreshes share
+  one in-flight scan through a watch channel.
+- uploads use a resumable session (metadata POST, then body PUT) rather than multipart media;
+  the resulting file and permissions are identical.
+- `trash_file` refuses the root, requires a single parent, and compares identity fields before
+  trashing.
+- media downloads hand out chunks; a chunk already in flight is not cancelled on shutdown, the
+  next request is.
 
 ## commands
 

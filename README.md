@@ -14,7 +14,7 @@ same MariaDB schema, same commands, same datasets. the music dashboard is intent
 | level system and `/level` | ported |
 | reaction roles and `/rr` | ported |
 | nicknames and `/nick` | ported |
-| Google Drive | pending |
+| Google Drive module | ported (commands pending) |
 | voice playback (songbird, no dashboard) | pending |
 
 ported commands: `/level`, `/rr` (create/list/delete/add/remove) and `/nick`

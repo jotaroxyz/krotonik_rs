@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use krotonik::app::App;
 use krotonik::commands::{self, Commands};
+use krotonik::modules::google::{Google, GoogleModule};
 use krotonik::modules::level_system::{LevelModule, LevelSystem};
 use krotonik::modules::reaction_roles::{ReactionRolesHandler, ReactionRolesModule};
 use krotonik::modules::{self, BotContext, Modules};
@@ -36,10 +37,18 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let google = Arc::new(Google::new(
+        config.google_client_id.clone(),
+        config.google_client_secret.clone(),
+        config.google_refresh_token.clone(),
+    ));
     let level = Arc::new(LevelSystem::new(config.guild_id.clone()));
     let reaction_roles = Arc::new(ReactionRolesHandler::new());
     let modules = match Modules::new(vec![
         Arc::new(modules::storage::Storage::new(spec)),
+        Arc::new(GoogleModule {
+            service: google.clone(),
+        }),
         Arc::new(LevelModule {
             service: level.clone(),
         }),
