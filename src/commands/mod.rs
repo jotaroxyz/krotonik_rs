@@ -144,11 +144,15 @@ impl Command {
             command = command.add_option(option.clone());
         }
         for subcommand in &self.subcommands {
-            command = command.add_option(CreateCommandOption::new(
+            let mut option = CreateCommandOption::new(
                 CommandOptionType::SubCommand,
                 subcommand.name,
                 subcommand.description,
-            ));
+            );
+            for child in &subcommand.options {
+                option = option.add_sub_option(child.clone());
+            }
+            command = command.add_option(option);
         }
         command
     }
@@ -310,6 +314,29 @@ mod tests {
 
     fn leaf(name: &'static str) -> Command {
         Command::new(name, "description").run(|_, _, _| Box::pin(async { Ok(()) }))
+    }
+
+    #[test]
+    fn subcommand_options_are_registered() {
+        let registry = Commands::new(vec![Command::new("nick", "Change nicknames").subcommands(
+            vec![
+                Command::new("cringe_user", "rename a user")
+                    .options(vec![
+                        CreateCommandOption::new(CommandOptionType::User, "target", "the user")
+                            .required(true),
+                    ])
+                    .run(|_, _, _| Box::pin(async { Ok(()) })),
+            ],
+        )])
+        .expect("valid registry");
+        let json = serde_json::to_value(registry.roots[0].to_create_command())
+            .expect("serializable command");
+        let options = json["options"].as_array().expect("options array");
+        assert_eq!(options[0]["name"], "cringe_user");
+        let nested = options[0]["options"].as_array().expect("nested options");
+        assert_eq!(nested[0]["name"], "target");
+        assert_eq!(nested[0]["type"], 6);
+        assert_eq!(nested[0]["required"], true);
     }
 
     #[test]
