@@ -26,8 +26,11 @@ use serenity::async_trait;
 use serenity::cache::Cache;
 use serenity::client::Context;
 use serenity::http::Http;
-use songbird::tracks::{PlayMode, TrackHandle, TrackResult, TrackState};
-use songbird::{Call, Songbird};
+use songbird::events::{
+    CoreEvent, Event, EventContext, EventHandler, TrackEvent, context_data::DisconnectReason,
+};
+use songbird::tracks::{PlayMode, Track as AudioTrack, TrackHandle, TrackResult, TrackState};
+use songbird::{Call, ConnectionInfo, Songbird};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio::time::error::Elapsed;
 
@@ -180,7 +183,7 @@ impl Module for MusicModule {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(service);
         log.info(format!(
-            "Music player connected to {voice_id}, dashboard in {music_id}"
+            "Music player configured for {voice_id}, dashboard in {music_id}"
         ));
         Ok(())
     }
@@ -311,7 +314,7 @@ impl MusicService {
         bot: UserId,
     ) -> Arc<Self> {
         let (sender, receiver) = mpsc::unbounded_channel();
-        let (join_tx, join_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let wake = Arc::new(Notify::new());
         let service = Arc::new(Self {
             guild,
@@ -338,16 +341,24 @@ impl MusicService {
                 message: None,
                 dirty: true,
             },
-            join_tx,
-            joining: false,
+            join_attempt: None,
+            departing: false,
+            generation: 0,
+            call_registered: false,
+            driver_ready: false,
+            connection_info: None,
+            renew: false,
+            observed_voice: false,
             last_render: None,
             retry_at: None,
             next_connect: Instant::now(),
             progress_at: Instant::now(),
             settle: None,
+            event_tx,
+            join_task: None,
             wake,
         };
-        let task = tokio::spawn(run(player, receiver, join_rx));
+        let task = tokio::spawn(run(player, receiver, event_rx));
         *service
             .task
             .lock()
@@ -660,9 +671,12 @@ struct Track {
 
 struct Current {
     track: Track,
-    handle: TrackHandle,
+    handle: Option<TrackHandle>,
+    playback_id: String,
+    audio: player::Worker,
+    delivered_frames: u64,
     children: Vec<Child>,
-    logged_progress: bool,
+    started: bool,
     logged_status_timeout: bool,
 }
 
@@ -676,16 +690,29 @@ struct State {
 }
 
 enum TrackPoll {
+    Preparing,
     Observed(TrackState),
     Finished,
+    Errored,
+    PcmError(String),
     TimedOut,
 }
 
-fn classify_track_poll(info: Result<TrackResult<TrackState>, Elapsed>) -> TrackPoll {
+fn classify_track_poll(
+    info: Result<TrackResult<TrackState>, Elapsed>,
+    pcm_error: Option<String>,
+) -> TrackPoll {
+    if let Some(error) = pcm_error {
+        return TrackPoll::PcmError(error);
+    }
     match info {
-        Ok(Ok(info)) if !info.playing.is_done() => TrackPoll::Observed(info),
-        Ok(_) => TrackPoll::Finished,
-        // a synchronous PCM read can block the mixer without ending playback
+        Ok(Ok(info)) => match &info.playing {
+            PlayMode::Errored(_) => TrackPoll::Errored,
+            mode if mode.is_done() => TrackPoll::Finished,
+            _ => TrackPoll::Observed(info),
+        },
+        Ok(Err(songbird::tracks::ControlError::Finished)) => TrackPoll::Finished,
+        Ok(Err(_)) => TrackPoll::Errored,
         Err(_) => TrackPoll::TimedOut,
     }
 }
@@ -704,9 +731,17 @@ struct Player {
     bot: UserId,
     call: Option<Arc<AsyncMutex<Call>>>,
     state: State,
-    /// Sender of the join task result; the actor never waits on a connection attempt.
-    join_tx: mpsc::UnboundedSender<Option<Arc<AsyncMutex<Call>>>>,
-    joining: bool,
+    /// Sender for Songbird callbacks and connection-task results; the actor owns all state.
+    event_tx: mpsc::UnboundedSender<PlayerEvent>,
+    join_task: Option<tokio::task::AbortHandle>,
+    join_attempt: Option<u64>,
+    departing: bool,
+    generation: u64,
+    call_registered: bool,
+    driver_ready: bool,
+    connection_info: Option<ConnectionInfo>,
+    renew: bool,
+    observed_voice: bool,
     last_render: Option<Instant>,
     retry_at: Option<Instant>,
     next_connect: Instant,
@@ -717,10 +752,89 @@ struct Player {
     wake: Arc<Notify>,
 }
 
+enum PlayerEvent {
+    Departed {
+        generation: u64,
+        reply: oneshot::Sender<bool>,
+    },
+    Joined {
+        generation: u64,
+        call: Option<Arc<AsyncMutex<Call>>>,
+        registered: bool,
+        succeeded: bool,
+    },
+    Prepared {
+        generation: u64,
+        track_id: u64,
+        audio: AudioTrack,
+    },
+    Driver(SessionEvent),
+}
+
+enum SessionEvent {
+    Ready {
+        generation: u64,
+        channel: u64,
+        guild: u64,
+        session_id: String,
+    },
+    Disconnected {
+        generation: u64,
+        channel: u64,
+        guild: u64,
+        session_id: String,
+        intentional: bool,
+    },
+    TrackError {
+        generation: u64,
+        track_id: u64,
+        playback_id: String,
+    },
+}
+
+struct SongbirdEvents {
+    generation: u64,
+    sender: mpsc::UnboundedSender<PlayerEvent>,
+    track: Option<(u64, String)>,
+}
+
+#[async_trait]
+impl EventHandler for SongbirdEvents {
+    async fn act(&self, context: &EventContext<'_>) -> Option<Event> {
+        let is_track_error = self.track.is_some();
+        let event = match (self.track.as_ref(), context) {
+            (Some((track_id, playback_id)), EventContext::Track(_)) => SessionEvent::TrackError {
+                generation: self.generation,
+                track_id: *track_id,
+                playback_id: playback_id.clone(),
+            },
+            (None, EventContext::DriverConnect(data) | EventContext::DriverReconnect(data)) => {
+                SessionEvent::Ready {
+                    generation: self.generation,
+                    channel: data.channel_id.0.get(),
+                    guild: data.guild_id.0.get(),
+                    session_id: data.session_id.to_owned(),
+                }
+            }
+            (None, EventContext::DriverDisconnect(data)) => SessionEvent::Disconnected {
+                generation: self.generation,
+                channel: data.channel_id.0.get(),
+                guild: data.guild_id.0.get(),
+                session_id: data.session_id.to_owned(),
+                intentional: data.reason.is_none()
+                    || matches!(data.reason, Some(DisconnectReason::Requested)),
+            },
+            _ => return None,
+        };
+        let _ = self.sender.send(PlayerEvent::Driver(event));
+        is_track_error.then_some(Event::Cancel)
+    }
+}
+
 async fn run(
     mut player: Player,
     mut receiver: mpsc::UnboundedReceiver<Command>,
-    mut joins: mpsc::UnboundedReceiver<Option<Arc<AsyncMutex<Call>>>>,
+    mut events: mpsc::UnboundedReceiver<PlayerEvent>,
 ) {
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -735,6 +849,7 @@ async fn run(
                     continue;
                 }
                 Some(Command::Shutdown { reply }) => {
+                    player.cancel_join();
                     player.end_current();
                     let _ = player.songbird.leave(player.guild).await;
                     let _ = reply.send(());
@@ -742,12 +857,13 @@ async fn run(
                 }
                 Some(command) => player.handle(command).await,
                 None => {
+                    player.cancel_join();
                     player.end_current();
                     let _ = player.songbird.leave(player.guild).await;
                     return;
                 }
             },
-            result = joins.recv() => player.joined(result),
+            event = events.recv() => player.event(event).await,
             _ = wake.notified() => {}
             _ = ticker.tick() => {}
         }
@@ -758,83 +874,396 @@ async fn run(
 
 impl Player {
     async fn maintain(&mut self) {
-        self.ensure_voice();
+        self.observe_voice().await;
         self.poll_track().await;
-        if self.state.current.is_none() && !self.state.queue.is_empty() {
+        if self.state.current.is_none()
+            && !self.state.queue.is_empty()
+            && self.driver_ready
+            && self.call.is_some()
+        {
             self.start_next().await;
         }
     }
 
-    /// Keeps the bot in `channels.voice`; songbird reconnects on its own in between.
-    fn ensure_voice(&mut self) {
-        let connected = self
-            .cache
-            .guild(self.guild)
-            .and_then(|guild| {
-                guild
-                    .voice_states
-                    .get(&self.bot)
-                    .and_then(|state| state.channel_id)
-            })
-            .is_some_and(|channel| channel == self.voice);
-        if connected {
-            self.joining = false;
-            if self.call.is_none() {
-                self.call = self.songbird.get(self.guild);
-            }
-            return;
+    async fn observe_voice(&mut self) {
+        let channel = self.cache.guild(self.guild).and_then(|guild| {
+            guild
+                .voice_states
+                .get(&self.bot)
+                .and_then(|state| state.channel_id)
+        });
+        self.record_voice_channel(channel);
+        self.observe_gateway_session().await;
+        if !self.driver_ready
+            && (self.renew || self.call.is_none())
+            && self.join_attempt.is_none()
+            && Instant::now() >= self.next_connect
+        {
+            self.begin_join();
         }
+    }
 
-        // not in the channel: whatever is playing is not reaching anyone
-        self.call = None;
-        if self.state.current.is_some() {
-            self.requeue_current();
-            self.state.dirty = true;
+    fn record_voice_channel(&mut self, channel: Option<ChannelId>) {
+        if channel == Some(self.voice) {
+            self.observed_voice = true;
+        } else if self.observed_voice {
+            self.observed_voice = false;
+            if !self.departing || channel.is_some() {
+                self.connection_lost();
+            }
         }
-        if self.joining || Instant::now() < self.next_connect {
-            return;
-        }
-        self.joining = true;
+    }
+
+    fn begin_join(&mut self) {
+        let generation = self.generation.wrapping_add(1);
+        self.generation = generation;
+        self.driver_ready = false;
+        self.connection_info = None;
+        self.join_attempt = Some(generation);
         self.next_connect = Instant::now() + RECONNECT_DELAY;
+
         let songbird = self.songbird.clone();
-        let sender = self.join_tx.clone();
+        let cache = self.cache.clone();
+        let bot = self.bot;
+        let sender = self.event_tx.clone();
         let (guild, voice) = (self.guild, self.voice);
-        tokio::spawn(async move {
-            match songbird.join(guild, voice).await {
-                Ok(call) => {
-                    let mut handle = call.lock().await;
-                    let _ = handle.deafen(true).await;
-                    drop(handle);
-                    let _ = sender.send(Some(call));
+        let replace = self.renew || self.call_registered;
+        self.departing = replace;
+        let registered_before = self.call_registered;
+        let task = tokio::spawn(async move {
+            let mut registered = registered_before;
+            if replace {
+                let departure = tokio::time::timeout(RECONNECT_DELAY, async {
+                    if songbird.get(guild).is_some() {
+                        songbird.remove(guild).await?;
+                    }
+                    registered = false;
+                    loop {
+                        let channel = cache.guild(guild).and_then(|guild| {
+                            guild
+                                .voice_states
+                                .get(&bot)
+                                .and_then(|state| state.channel_id)
+                        });
+                        if channel.is_none() {
+                            break;
+                        }
+                        tokio::time::sleep(TICK).await;
+                    }
+                    let (reply, confirmed) = oneshot::channel();
+                    sender
+                        .send(PlayerEvent::Departed { generation, reply })
+                        .map_err(|_| anyhow!("the music player stopped during renewal"))?;
+                    if !confirmed.await.unwrap_or(false) {
+                        bail!("the music voice renewal was superseded");
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .context("music voice departure timed out")
+                .and_then(|result| result);
+                if let Err(error) = departure {
+                    root().scope("music").warn_with(
+                        "Could not confirm departure from the music voice channel",
+                        &error,
+                    );
+                    let _ = sender.send(PlayerEvent::Joined {
+                        generation,
+                        call: songbird.get(guild),
+                        registered,
+                        succeeded: false,
+                    });
+                    return;
+                }
+            }
+            let existed = songbird.get(guild).is_some();
+            let call = songbird.get_or_insert(guild);
+            if !existed {
+                registered = false;
+            }
+            if !registered {
+                let mut handler = call.lock().await;
+                for event in [
+                    CoreEvent::DriverConnect,
+                    CoreEvent::DriverReconnect,
+                    CoreEvent::DriverDisconnect,
+                ] {
+                    handler.add_global_event(
+                        Event::Core(event),
+                        SongbirdEvents {
+                            generation,
+                            sender: sender.clone(),
+                            track: None,
+                        },
+                    );
+                }
+                registered = true;
+            }
+            let succeeded = match songbird.join(guild, voice).await {
+                Ok(joined_call) => {
+                    let _ = joined_call.lock().await.deafen(true).await;
+                    true
                 }
                 Err(error) => {
                     root().scope("music").error(format!(
                         "Could not join the music voice channel {voice}: {error}"
                     ));
-                    let _ = sender.send(None);
+                    false
                 }
-            }
+            };
+            let _ = sender.send(PlayerEvent::Joined {
+                generation,
+                call: Some(call),
+                registered,
+                succeeded,
+            });
         });
+        self.join_task = Some(task.abort_handle());
     }
 
-    fn joined(&mut self, result: Option<Option<Arc<AsyncMutex<Call>>>>) {
-        self.joining = false;
-        let Some(Some(call)) = result else {
-            return;
-        };
-        let changed = self
-            .call
-            .as_ref()
-            .is_none_or(|current| !Arc::ptr_eq(current, &call));
-        self.call = Some(call);
-        if changed {
-            // a new connection starts with no tracks
-            self.requeue_current();
-            self.state.dirty = true;
-            root()
-                .scope("music")
-                .info(format!("Joined the music voice channel {}", self.voice));
+    async fn event(&mut self, event: Option<PlayerEvent>) {
+        match event {
+            Some(PlayerEvent::Departed { generation, reply }) => {
+                let channel = self.cache.guild(self.guild).and_then(|guild| {
+                    guild
+                        .voice_states
+                        .get(&self.bot)
+                        .and_then(|state| state.channel_id)
+                });
+                let accepted = self.generation == generation
+                    && self.join_attempt == Some(generation)
+                    && self.departing
+                    && channel.is_none();
+                if accepted {
+                    self.observed_voice = false;
+                    self.departing = false;
+                }
+                let _ = reply.send(accepted);
+            }
+            Some(PlayerEvent::Joined {
+                generation,
+                call,
+                registered,
+                succeeded,
+            }) => {
+                self.joined(generation, call, registered, succeeded);
+            }
+            Some(PlayerEvent::Prepared {
+                generation,
+                track_id,
+                mut audio,
+            }) => {
+                let Some(current) = self.state.current.as_mut().filter(|current| {
+                    generation == self.generation
+                        && current.track.id == track_id
+                        && current.playback_id == audio.uuid.to_string()
+                        && current.handle.is_none()
+                }) else {
+                    return;
+                };
+                let Some(call) = self.call.as_ref().filter(|_| self.driver_ready) else {
+                    self.requeue_current();
+                    self.state.dirty = true;
+                    return;
+                };
+                if self.state.paused {
+                    audio = audio.pause();
+                }
+                let handle = call.lock().await.play(audio);
+                if let Err(error) = handle.add_event(
+                    Event::Track(TrackEvent::Error),
+                    SongbirdEvents {
+                        generation,
+                        sender: self.event_tx.clone(),
+                        track: Some((track_id, current.playback_id.clone())),
+                    },
+                ) {
+                    root().scope("music").warn(format!(
+                        "Could not observe playback errors for #{track_id}: {error}"
+                    ));
+                }
+                current.handle = Some(handle);
+                self.progress_at = Instant::now();
+            }
+            Some(PlayerEvent::Driver(event)) => self.session_event(event).await,
+            None => {}
         }
+    }
+
+    fn joined(
+        &mut self,
+        generation: u64,
+        call: Option<Arc<AsyncMutex<Call>>>,
+        registered: bool,
+        succeeded: bool,
+    ) {
+        if self.join_attempt != Some(generation) {
+            return;
+        }
+        self.join_attempt = None;
+        self.join_task = None;
+        self.departing = false;
+        if generation != self.generation {
+            self.renew = true;
+            return;
+        }
+        self.call = call;
+        self.call_registered = registered;
+        if succeeded {
+            self.renew = false;
+        } else {
+            self.connection_lost();
+        }
+    }
+
+    async fn observe_gateway_session(&mut self) -> Option<String> {
+        if self.departing {
+            return None;
+        }
+        let established = self.call.is_some() && self.join_attempt.is_none();
+        if self.renew && self.join_attempt.is_none() && !established {
+            return None;
+        }
+        let call = self
+            .call
+            .clone()
+            .or_else(|| self.songbird.get(self.guild))?;
+        // Call updates gateway session data before attempting a driver connection
+        let (channel, connection_info) = {
+            let call = call.lock().await;
+            (
+                call.current_channel(),
+                call.current_connection()
+                    .filter(|connection| {
+                        connection.channel_id.0.get() == self.voice.get()
+                            && connection.guild_id.0.get() == self.guild.get()
+                    })
+                    .cloned(),
+            )
+        };
+        if established && channel.map(|channel| channel.0.get()) != Some(self.voice.get()) {
+            self.connection_lost();
+            return None;
+        }
+        if self.connection_info.as_ref().is_some_and(|previous| {
+            connection_info.as_ref().is_some_and(|current| {
+                previous.endpoint != current.endpoint || previous.token != current.token
+            })
+        }) {
+            self.connection_lost();
+            return None;
+        }
+        if self.renew && self.join_attempt.is_none() {
+            return None;
+        }
+        let session_id = connection_info
+            .as_ref()
+            .map(|connection| connection.session_id.clone());
+        if self
+            .connection_info
+            .as_ref()
+            .map(|connection| &connection.session_id)
+            != session_id.as_ref()
+        {
+            self.driver_ready = false;
+        }
+        if let Some(connection_info) = connection_info {
+            self.connection_info = Some(connection_info);
+        }
+        session_id
+    }
+
+    async fn session_event(&mut self, event: SessionEvent) {
+        match &event {
+            SessionEvent::Ready {
+                generation,
+                channel,
+                guild,
+                session_id,
+            }
+            | SessionEvent::Disconnected {
+                generation,
+                channel,
+                guild,
+                session_id,
+                ..
+            } => {
+                if *generation != self.generation
+                    || *channel != self.voice.get()
+                    || *guild != self.guild.get()
+                {
+                    return;
+                }
+                let observed_session = self.observe_gateway_session().await;
+                if *generation != self.generation || observed_session.as_deref() != Some(session_id)
+                {
+                    return;
+                }
+            }
+            SessionEvent::TrackError { .. } => {}
+        }
+        match event {
+            SessionEvent::Ready { .. } => {
+                let newly_ready = !self.driver_ready;
+                self.driver_ready = true;
+                if newly_ready {
+                    root()
+                        .scope("music")
+                        .info(format!("Joined the music voice channel {}", self.voice));
+                }
+            }
+            SessionEvent::Disconnected {
+                intentional: false, ..
+            } => {
+                self.connection_lost();
+            }
+            SessionEvent::TrackError {
+                generation,
+                track_id,
+                playback_id,
+            } if generation == self.generation
+                && self.state.current.as_ref().is_some_and(|current| {
+                    current.track.id == track_id && current.playback_id == playback_id
+                }) =>
+            {
+                let error = self
+                    .state
+                    .current
+                    .as_ref()
+                    .and_then(|current| current.audio.progress().1);
+                root().scope("music").warn(match error {
+                    Some(error) => format!("PCM worker failed for #{track_id}: {error}"),
+                    None => format!("Playback failed for #{track_id}"),
+                });
+                self.end_current();
+                self.state.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn cancel_join(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.join_attempt = None;
+        self.departing = false;
+        self.driver_ready = false;
+        self.connection_info = None;
+        if let Some(task) = self.join_task.take() {
+            task.abort();
+        }
+    }
+
+    fn connection_lost(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.driver_ready = false;
+        self.connection_info = None;
+        self.call = None;
+        self.renew = true;
+        self.next_connect = Instant::now() + RECONNECT_DELAY;
+        if self.state.current.is_some() {
+            self.requeue_current();
+        }
+        self.state.dirty = true;
     }
 
     async fn poll_track(&mut self) {
@@ -844,23 +1273,48 @@ impl Player {
         let Some(current) = self.state.current.as_mut() else {
             return;
         };
-        let handle = current.handle.clone();
-        let info = tokio::time::timeout(TRACK_REQUEST_TIMEOUT, handle.get_info()).await;
-        match classify_track_poll(info) {
+        let (frames, error) = current.audio.progress();
+        if let Some(error) = error {
+            root().scope("music").warn(format!(
+                "PCM worker failed for #{}: {error}",
+                current.track.id
+            ));
+            self.end_current();
+            self.state.dirty = true;
+            return;
+        }
+        if frames != current.delivered_frames || self.state.paused {
+            self.progress_at = Instant::now();
+        }
+        current.delivered_frames = frames;
+        self.state.position = frames / player::SAMPLE_RATE;
+        if !current.started && frames != 0 {
+            current.started = true;
+            root().quiet_scope("music").debug(format_args!(
+                "First playback progress for #{}",
+                current.track.id
+            ));
+            root().scope("music").info(format!(
+                "Playing #{} {}",
+                current.track.id, current.track.info.title
+            ));
+            self.state.dirty = true;
+        }
+        let poll = if let Some(handle) = current.handle.clone() {
+            classify_track_poll(
+                tokio::time::timeout(TRACK_REQUEST_TIMEOUT, handle.get_info()).await,
+                current.audio.progress().1,
+            )
+        } else {
+            TrackPoll::Preparing
+        };
+        match poll {
+            TrackPoll::Preparing => {}
             TrackPoll::Observed(info) => {
-                let position = info.position.as_secs();
                 let paused = !matches!(info.playing, PlayMode::Play);
-                if position != self.state.position || paused {
+                if paused || paused != self.state.paused {
                     self.progress_at = Instant::now();
                 }
-                if !current.logged_progress && !info.position.is_zero() {
-                    current.logged_progress = true;
-                    root().quiet_scope("music").debug(format_args!(
-                        "First playback progress for #{}",
-                        current.track.id
-                    ));
-                }
-                self.state.position = position;
                 if paused != self.state.paused {
                     self.state.paused = paused;
                     self.state.dirty = true;
@@ -875,6 +1329,23 @@ impl Player {
                         TRACK_REQUEST_TIMEOUT.as_secs(),
                     ));
                 }
+            }
+            TrackPoll::PcmError(error) => {
+                root().scope("music").warn(format!(
+                    "PCM worker failed for #{}: {error}",
+                    current.track.id
+                ));
+                self.end_current();
+                self.state.dirty = true;
+                return;
+            }
+            TrackPoll::Errored => {
+                root()
+                    .scope("music")
+                    .warn(format!("Playback failed for #{}", current.track.id));
+                self.end_current();
+                self.state.dirty = true;
+                return;
             }
             TrackPoll::Finished => {
                 root()
@@ -895,8 +1366,8 @@ impl Player {
         let Some(track) = self.state.queue.pop_front() else {
             return;
         };
-        // only play into a confirmed connection; `ensure_voice` owns reconnecting
-        let Some(call) = self.call.clone() else {
+        // only play after a driver-ready event; `observe_voice` owns reconnecting
+        let Some(_) = self.call.as_ref().filter(|_| self.driver_ready) else {
             self.state.queue.push_front(track);
             return;
         };
@@ -911,19 +1382,44 @@ impl Player {
                 return;
             }
         };
-        let handle = call.lock().await.play_input(player::input(pipeline.audio));
+        let (input, audio) = match player::input(pipeline.audio) {
+            Ok(input) => input,
+            Err(error) => {
+                ytdlp::dispose(pipeline.children);
+                root().scope("music").warn(format!(
+                    "Could not start PCM worker for #{}: {error}",
+                    track.id
+                ));
+                self.state.dirty = true;
+                return;
+            }
+        };
+        let prepared = AudioTrack::new(input);
+        let playback_id = prepared.uuid.to_string();
+        let prefill = audio.prefill();
+        let sender = self.event_tx.clone();
+        let generation = self.generation;
+        let track_id = track.id;
+        tokio::spawn(async move {
+            prefill.await;
+            let _ = sender.send(PlayerEvent::Prepared {
+                generation,
+                track_id,
+                audio: prepared,
+            });
+        });
         root().quiet_scope("music").debug(format_args!(
-            "Submitted playback pipeline for #{}",
+            "Preparing playback pipeline for #{}",
             track.id
         ));
-        root()
-            .scope("music")
-            .info(format!("Playing #{} {}", track.id, track.info.title));
         self.state.current = Some(Current {
             track,
-            handle,
+            handle: None,
+            playback_id,
+            audio,
+            delivered_frames: 0,
             children: pipeline.children,
-            logged_progress: false,
+            started: false,
             logged_status_timeout: false,
         });
         self.state.position = 0;
@@ -936,8 +1432,10 @@ impl Player {
     /// Drops the current track without putting it back.
     fn end_current(&mut self) {
         if let Some(current) = self.state.current.take() {
-            let _ = current.handle.stop();
-            ytdlp::dispose(current.children);
+            if let Some(handle) = current.handle {
+                let _ = handle.stop();
+            }
+            current.audio.dispose(current.children);
         }
         self.state.position = 0;
         self.state.paused = false;
@@ -948,8 +1446,10 @@ impl Player {
         let Some(current) = self.state.current.take() else {
             return;
         };
-        let _ = current.handle.stop();
-        ytdlp::dispose(current.children);
+        if let Some(handle) = current.handle {
+            let _ = handle.stop();
+        }
+        current.audio.dispose(current.children);
         let mut track = current.track;
         track.stalls += 1;
         if track.stalls >= 2 {
@@ -970,8 +1470,10 @@ impl Player {
     /// Drops the current track and plays it again once playback can resume.
     fn requeue_current(&mut self) {
         if let Some(current) = self.state.current.take() {
-            let _ = current.handle.stop();
-            ytdlp::dispose(current.children);
+            if let Some(handle) = current.handle {
+                let _ = handle.stop();
+            }
+            current.audio.dispose(current.children);
             self.state.queue.push_front(current.track);
         }
         self.state.position = 0;
@@ -1003,8 +1505,13 @@ impl Player {
             }
             Command::Pause { reply } => {
                 let paused = self.state.current.is_some();
-                if let Some(current) = self.state.current.as_ref() {
-                    let _ = current.handle.pause();
+                if let Some(handle) = self
+                    .state
+                    .current
+                    .as_ref()
+                    .and_then(|current| current.handle.as_ref())
+                {
+                    let _ = handle.pause();
                 }
                 self.state.paused = paused;
                 self.state.dirty = true;
@@ -1013,8 +1520,13 @@ impl Player {
             }
             Command::Resume { reply } => {
                 let resumed = self.state.current.is_some();
-                if let Some(current) = self.state.current.as_ref() {
-                    let _ = current.handle.play();
+                if let Some(handle) = self
+                    .state
+                    .current
+                    .as_ref()
+                    .and_then(|current| current.handle.as_ref())
+                {
+                    let _ = handle.play();
                 }
                 self.state.paused = !resumed;
                 self.state.dirty = true;
@@ -1053,6 +1565,7 @@ impl Player {
                 title: current.track.info.title.clone(),
                 duration: current.track.info.duration,
                 thumbnail: current.track.info.thumbnail.clone(),
+                started: current.started,
             }),
             paused: self.state.paused,
             position: self.state.position,
@@ -1147,6 +1660,96 @@ mod tests {
             .collect()
     }
 
+    fn offline_player() -> Player {
+        Player {
+            http: Arc::new(Http::new("unused")),
+            cache: Arc::new(Cache::default()),
+            songbird: Songbird::serenity(),
+            guild: GuildId::new(1),
+            voice: ChannelId::new(2),
+            channel: ChannelId::new(3),
+            bot: UserId::new(4),
+            call: None,
+            state: State {
+                queue: VecDeque::new(),
+                current: None,
+                paused: false,
+                position: 0,
+                message: None,
+                dirty: true,
+            },
+            event_tx: mpsc::unbounded_channel().0,
+            join_task: None,
+            join_attempt: None,
+            departing: false,
+            generation: 0,
+            call_registered: false,
+            driver_ready: false,
+            connection_info: None,
+            renew: false,
+            observed_voice: false,
+            last_render: None,
+            retry_at: None,
+            next_connect: Instant::now(),
+            progress_at: Instant::now(),
+            settle: None,
+            wake: Arc::new(Notify::new()),
+        }
+    }
+
+    async fn gateway_call(player: &Player, session_id: &str) -> Arc<AsyncMutex<Call>> {
+        let mut call = Call::standalone(player.guild, player.bot);
+        // gateway-only setup exercises session changes without starting network audio
+        assert!(call.join_gateway(player.voice).await.is_err());
+        call.update_state(session_id.to_owned(), Some(player.voice));
+        call.update_server("voice.invalid".into(), "unused".into());
+        assert_eq!(call.current_connection().unwrap().session_id, session_id);
+        Arc::new(AsyncMutex::new(call))
+    }
+
+    fn cache_voice(player: &Player, channel: Option<ChannelId>, session_id: &str) {
+        let mut guild = serenity::all::Guild::default();
+        guild.id = player.guild;
+        if let Some(channel) = channel {
+            let state = serde_json::from_value(serde_json::json!({
+                "channel_id": channel,
+                "guild_id": player.guild,
+                "user_id": player.bot,
+                "session_id": session_id,
+                "deaf": false,
+                "mute": false,
+                "self_deaf": true,
+                "self_mute": false,
+                "self_video": false,
+                "suppress": false,
+            }))
+            .unwrap();
+            guild.voice_states.insert(player.bot, state);
+        }
+        let mut event: serenity::all::GuildCreateEvent =
+            serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
+        player.cache.update(&mut event);
+    }
+
+    fn ready(player: &Player, session_id: &str) -> SessionEvent {
+        SessionEvent::Ready {
+            generation: player.generation,
+            channel: player.voice.get(),
+            guild: player.guild.get(),
+            session_id: session_id.into(),
+        }
+    }
+
+    fn disconnected(player: &Player, session_id: &str) -> SessionEvent {
+        SessionEvent::Disconnected {
+            generation: player.generation,
+            channel: player.voice.get(),
+            guild: player.guild.get(),
+            session_id: session_id.into(),
+            intentional: false,
+        }
+    }
+
     fn matches(queue: &VecDeque<Track>, query: &str) -> Vec<(usize, u64)> {
         let QueueSearch::Matches(matches) = queue_search(queue, query) else {
             panic!("expected a nonempty queue");
@@ -1207,35 +1810,6 @@ mod tests {
 
     #[tokio::test]
     async fn stale_queue_pick_does_not_remove_track_at_reused_position_after_restart() {
-        fn offline_player() -> Player {
-            Player {
-                http: Arc::new(Http::new("unused")),
-                cache: Arc::new(Cache::default()),
-                songbird: Songbird::serenity(),
-                guild: GuildId::new(1),
-                voice: ChannelId::new(2),
-                channel: ChannelId::new(3),
-                bot: UserId::new(4),
-                call: None,
-                state: State {
-                    queue: VecDeque::new(),
-                    current: None,
-                    paused: false,
-                    position: 0,
-                    message: None,
-                    dirty: true,
-                },
-                join_tx: mpsc::unbounded_channel().0,
-                joining: false,
-                last_render: None,
-                retry_at: None,
-                next_connect: Instant::now(),
-                progress_at: Instant::now(),
-                settle: None,
-                wake: Arc::new(Notify::new()),
-            }
-        }
-
         async fn add(player: &mut Player, interaction_id: InteractionId, title: &str) {
             let (reply, result) = oneshot::channel();
             player
@@ -1279,9 +1853,747 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn songbird_track_error_callback_enqueues_an_owned_one_shot_event() {
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let handler = SongbirdEvents {
+            generation: 12,
+            sender,
+            track: Some((777, "playback-uuid".into())),
+        };
+        let context = EventContext::Track(&[]);
+        assert_eq!(handler.act(&context).await, Some(Event::Cancel));
+        assert!(matches!(
+            events.recv().await,
+            Some(PlayerEvent::Driver(SessionEvent::TrackError {
+                generation: 12,
+                track_id: 777,
+                playback_id,
+            })) if playback_id == "playback-uuid"
+        ));
+    }
+
+    #[tokio::test]
+    async fn first_connection_info_sets_a_baseline_without_recovery() {
+        let mut player = offline_player();
+        player.call = Some(gateway_call(&player, "first session").await);
+        assert_eq!(player.generation, 0);
+        assert!(player.observe_gateway_session().await.is_some());
+        assert_eq!(player.generation, 0);
+        assert!(!player.renew);
+        assert!(!player.driver_ready);
+        assert_eq!(
+            player
+                .connection_info
+                .as_ref()
+                .map(|connection| connection.session_id.as_str()),
+            Some("first session")
+        );
+    }
+
+    #[tokio::test]
+    async fn authoritative_call_channel_recovers_before_cache_observes_join() {
+        for channel in [Some(ChannelId::new(99)), None] {
+            let mut player = offline_player();
+            let call = gateway_call(&player, "session").await;
+            player.call = Some(call.clone());
+            assert!(!player.observed_voice);
+            if let Some(channel) = channel {
+                call.lock()
+                    .await
+                    .update_state("session".into(), Some(channel));
+            } else {
+                call.lock()
+                    .await
+                    .update_state("session".into(), None::<ChannelId>);
+            }
+
+            player.observe_voice().await;
+
+            assert_eq!(player.generation, 1);
+            assert!(player.renew);
+            assert!(player.call.is_none());
+            assert!(!player.observed_voice);
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_join_and_departure_ignore_call_channel_mismatches() {
+        for departing in [false, true] {
+            let mut player = offline_player();
+            let call = gateway_call(&player, "session").await;
+            player.call = Some(call.clone());
+            player.generation = 7;
+            player.join_attempt = Some(7);
+            player.departing = departing;
+            player.renew = departing;
+            call.lock()
+                .await
+                .update_state("session".into(), None::<ChannelId>);
+
+            player.observe_gateway_session().await;
+
+            assert_eq!(player.generation, 7);
+            assert_eq!(player.join_attempt, Some(7));
+            assert!(player.call.is_some());
+            assert_eq!(player.renew, departing);
+        }
+    }
+
+    #[test]
+    fn cache_presence_does_not_mark_the_driver_ready() {
+        let mut player = offline_player();
+        player.record_voice_channel(Some(player.voice));
+        assert!(player.observed_voice);
+        assert!(!player.driver_ready);
+        assert!(player.call.is_none());
+    }
+
+    #[tokio::test]
+    async fn late_driver_events_and_join_results_cannot_change_a_newer_session() {
+        let mut player = offline_player();
+        player.generation = 2;
+        player.join_attempt = Some(2);
+        player
+            .session_event(SessionEvent::Ready {
+                generation: 1,
+                channel: player.voice.get(),
+                guild: player.guild.get(),
+                session_id: "old session".into(),
+            })
+            .await;
+        player.joined(1, None, true, true);
+        assert!(!player.driver_ready);
+        assert_eq!(player.join_attempt, Some(2));
+        assert!(player.connection_info.is_none());
+    }
+
+    #[test]
+    fn join_success_waits_for_driver_ready_event() {
+        let mut player = offline_player();
+        player.generation = 3;
+        player.join_attempt = Some(3);
+        player.joined(3, None, true, true);
+        assert!(!player.driver_ready);
+        assert!(player.call.is_none());
+    }
+
+    #[tokio::test]
+    async fn intentional_and_stale_disconnects_do_not_end_the_current_session() {
+        let mut player = offline_player();
+        player.generation = 9;
+        player.call = Some(gateway_call(&player, "current session").await);
+        player
+            .session_event(ready(&player, "current session"))
+            .await;
+        player
+            .session_event(disconnected(&player, "old session"))
+            .await;
+        player
+            .session_event(SessionEvent::Disconnected {
+                generation: 9,
+                channel: player.voice.get(),
+                guild: player.guild.get(),
+                session_id: "current session".into(),
+                intentional: true,
+            })
+            .await;
+        assert!(player.driver_ready);
+        assert!(!player.renew);
+        assert_eq!(
+            player
+                .connection_info
+                .as_ref()
+                .map(|connection| connection.session_id.as_str()),
+            Some("current session")
+        );
+    }
+
+    #[test]
+    fn failed_join_never_marks_ready_and_schedules_a_throttled_renewal() {
+        let mut player = offline_player();
+        player.generation = 4;
+        player.join_attempt = Some(4);
+        player.departing = true;
+        player.joined(4, None, true, false);
+        assert!(!player.departing);
+        assert!(!player.driver_ready);
+        assert!(player.renew);
+        assert!(player.join_attempt.is_none());
+        assert_eq!(player.generation, 5);
+        assert!(player.next_connect > Instant::now());
+    }
+
+    #[tokio::test]
+    async fn terminal_failure_with_voice_cache_present_requeues_once_with_its_id() {
+        use std::io::Cursor;
+
+        let mut player = offline_player();
+        player.generation = 7;
+        player.record_voice_channel(Some(player.voice));
+        let call = gateway_call(&player, "active session").await;
+        player.call = Some(call.clone());
+        let (input, audio) = player::input(Cursor::new(Vec::<u8>::new())).unwrap();
+        let handle = call.lock().await.play_input(input);
+        player.state.current = Some(Current {
+            track: track(987654321, "Interrupted"),
+            playback_id: handle.uuid().to_string(),
+            handle: Some(handle),
+            audio,
+            delivered_frames: 0,
+            children: Vec::new(),
+            started: false,
+            logged_status_timeout: false,
+        });
+
+        player
+            .session_event(SessionEvent::Ready {
+                generation: 7,
+                channel: player.voice.get(),
+                guild: player.guild.get(),
+                session_id: "active session".into(),
+            })
+            .await;
+        player
+            .session_event(SessionEvent::Disconnected {
+                generation: 7,
+                channel: player.voice.get(),
+                guild: player.guild.get(),
+                session_id: "active session".into(),
+                intentional: false,
+            })
+            .await;
+        player
+            .session_event(SessionEvent::Disconnected {
+                generation: 7,
+                channel: player.voice.get(),
+                guild: player.guild.get(),
+                session_id: "active session".into(),
+                intentional: false,
+            })
+            .await;
+        assert!(player.observed_voice);
+        assert!(!player.driver_ready);
+        assert!(player.state.current.is_none());
+        assert_eq!(
+            player
+                .state
+                .queue
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            [987654321]
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_gateway_session_failure_before_ready_recovers_and_rejects_old_events() {
+        for observed_before_callback in [false, true] {
+            let mut player = offline_player();
+            let call = gateway_call(&player, "A").await;
+            player.call = Some(call.clone());
+            cache_voice(&player, Some(player.voice), "A");
+            player.session_event(ready(&player, "A")).await;
+            assert!(player.driver_ready);
+            let generation = player.generation;
+
+            call.lock()
+                .await
+                .update_state("B".into(), Some(player.voice));
+            cache_voice(&player, Some(player.voice), "B");
+            if observed_before_callback {
+                player.observe_voice().await;
+                assert!(!player.driver_ready);
+                player.session_event(ready(&player, "A")).await;
+                assert!(!player.driver_ready);
+                assert_eq!(
+                    player
+                        .connection_info
+                        .as_ref()
+                        .map(|connection| connection.session_id.as_str()),
+                    Some("B")
+                );
+                player.session_event(disconnected(&player, "A")).await;
+                assert_eq!(player.generation, generation);
+                assert!(player.join_attempt.is_none());
+                assert!(!player.renew);
+            }
+
+            let stale_ready = ready(&player, "A");
+            let stale_disconnect = disconnected(&player, "A");
+            player.session_event(disconnected(&player, "B")).await;
+            assert_ne!(player.generation, generation);
+            let recovery_generation = player.generation;
+            player.session_event(stale_ready).await;
+            player.session_event(stale_disconnect).await;
+            assert_eq!(player.generation, recovery_generation);
+            assert!(player.renew);
+            assert!(!player.driver_ready);
+            assert!(player.call.is_none());
+            assert!(player.next_connect > Instant::now());
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_or_token_replacement_rejoins_and_rejects_old_callbacks() {
+        for change_endpoint in [true, false] {
+            let mut player = offline_player();
+            let call = gateway_call(&player, "same session").await;
+            player.call = Some(call.clone());
+            player.session_event(ready(&player, "same session")).await;
+            assert!(player.driver_ready);
+            let generation = player.generation;
+            let old_ready = ready(&player, "same session");
+            let old_disconnected = disconnected(&player, "same session");
+            let old_disconnected_again = disconnected(&player, "same session");
+
+            call.lock().await.update_server(
+                if change_endpoint {
+                    "voice-replaced.invalid".into()
+                } else {
+                    "voice.invalid".into()
+                },
+                if change_endpoint {
+                    "unused".into()
+                } else {
+                    "replacement token".into()
+                },
+            );
+            player.session_event(old_disconnected).await;
+
+            assert_ne!(player.generation, generation);
+            let recovery_generation = player.generation;
+            assert!(player.renew);
+            assert!(!player.driver_ready);
+            assert!(player.call.is_none());
+            player.session_event(old_ready).await;
+            player.session_event(old_disconnected_again).await;
+            assert_eq!(player.generation, recovery_generation);
+            assert!(!player.driver_ready);
+            assert!(player.renew);
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_gateway_session_can_reconnect_transparently() {
+        let mut player = offline_player();
+        let call = gateway_call(&player, "A").await;
+        player.call = Some(call.clone());
+        cache_voice(&player, Some(player.voice), "A");
+        player.session_event(ready(&player, "A")).await;
+        let generation = player.generation;
+        call.lock()
+            .await
+            .update_state("B".into(), Some(player.voice));
+        cache_voice(&player, Some(player.voice), "B");
+        player.observe_voice().await;
+        assert!(!player.driver_ready);
+        assert!(player.join_attempt.is_none());
+        player.session_event(ready(&player, "B")).await;
+        assert!(player.driver_ready);
+        assert_eq!(player.generation, generation);
+        assert!(!player.renew);
+    }
+
+    #[tokio::test]
+    async fn renewal_waits_for_departure_then_accepts_ready_and_joined_in_the_same_attempt() {
+        use serenity::futures::StreamExt;
+        use serenity::gateway::{ShardRunnerMessage, VoiceGatewayManager};
+
+        let mut player = offline_player();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        player.event_tx = sender;
+        player.songbird.initialise_client_data(1, player.bot);
+        let (shard_tx, mut shard_rx) = serenity::futures::channel::mpsc::unbounded();
+        player.songbird.register_shard(0, shard_tx).await;
+        let call = player.songbird.get_or_insert(player.guild);
+        {
+            let mut handler = call.lock().await;
+            let gateway = handler.join_gateway(player.voice).await.unwrap();
+            handler.update_state("A".into(), Some(player.voice));
+            handler.update_server("voice.invalid".into(), "unused".into());
+            drop(gateway);
+        }
+        // consume the initial gateway join request
+        assert!(matches!(
+            shard_rx.next().await,
+            Some(ShardRunnerMessage::Message(_))
+        ));
+        player.call = Some(call);
+        cache_voice(&player, Some(player.voice), "A");
+        player.observe_voice().await;
+        player.session_event(ready(&player, "A")).await;
+        player.session_event(disconnected(&player, "A")).await;
+        assert!(player.observed_voice);
+        assert!(player.renew);
+        player.begin_join();
+        let generation = player.generation;
+        assert_eq!(player.join_attempt, Some(generation));
+        assert!(player.departing);
+
+        let leave = tokio::time::timeout(TRACK_REQUEST_TIMEOUT, shard_rx.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let ShardRunnerMessage::Message(leave) = leave else {
+            panic!("expected gateway leave");
+        };
+        let leave: serde_json::Value = serde_json::from_str(&leave.to_string()).unwrap();
+        assert!(leave["d"]["channel_id"].is_null());
+        player.observe_voice().await;
+        assert_eq!(player.generation, generation);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), shard_rx.next())
+                .await
+                .is_err()
+        );
+
+        cache_voice(&player, None, "A");
+        player.observe_voice().await;
+        assert_eq!(player.generation, generation);
+        assert_eq!(player.join_attempt, Some(generation));
+        let departed = tokio::time::timeout(TRACK_REQUEST_TIMEOUT, events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&departed, PlayerEvent::Departed { .. }));
+        player.event(Some(departed)).await;
+        assert!(!player.departing);
+        assert_eq!(player.join_attempt, Some(generation));
+        let join = tokio::time::timeout(TRACK_REQUEST_TIMEOUT, shard_rx.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let ShardRunnerMessage::Message(join) = join else {
+            panic!("expected gateway join");
+        };
+        let join: serde_json::Value = serde_json::from_str(&join.to_string()).unwrap();
+        assert_eq!(join["d"]["channel_id"], player.voice.get());
+
+        // supply driver/API completion without making a live voice connection
+        player.join_task.take().unwrap().abort();
+        let connected = gateway_call(&player, "B").await;
+        player.call = Some(connected.clone());
+        cache_voice(&player, Some(player.voice), "B");
+        player.session_event(ready(&player, "B")).await;
+        player.joined(generation, Some(connected), true, true);
+        assert!(player.driver_ready);
+        assert_eq!(player.generation, generation);
+        assert!(player.join_attempt.is_none());
+        assert!(!player.renew);
+    }
+
+    #[test]
+    fn a_real_departure_after_joining_starts_still_invalidates_the_attempt() {
+        let mut player = offline_player();
+        player.generation = 6;
+        player.join_attempt = Some(6);
+        player.record_voice_channel(Some(player.voice));
+        player.record_voice_channel(None);
+        assert_ne!(player.generation, 6);
+        assert!(player.renew);
+        assert_eq!(player.join_attempt, Some(6));
+        player.joined(6, None, true, true);
+        assert!(player.join_attempt.is_none());
+        assert!(!player.driver_ready);
+        assert!(player.renew);
+    }
+
+    fn install_pcm(
+        player: &mut Player,
+        input: songbird::input::Input,
+        audio: player::Worker,
+    ) -> songbird::input::Parsed {
+        player.state.current = Some(Current {
+            track: track(777, "PCM timing"),
+            handle: None,
+            playback_id: "test pipeline".into(),
+            audio,
+            delivered_frames: 0,
+            children: Vec::new(),
+            started: false,
+            logged_status_timeout: false,
+        });
+        player::tests::parsed(input)
+    }
+
+    #[tokio::test]
+    async fn inserted_silence_keeps_starting_and_cannot_defeat_the_watchdog() {
+        let mut player = offline_player();
+        let (sender, source) = player::tests::source();
+        let (input, worker) = player::input(source).unwrap();
+        let mut parsed = install_pcm(&mut player, input, worker);
+        for _ in 0..100 {
+            assert_eq!(parsed.format.next_packet().unwrap().dur, 960);
+        }
+        player.poll_track().await;
+        assert!(!player.state.current.as_ref().unwrap().started);
+        assert_eq!(player.state.position, 0);
+        player.progress_at = Instant::now() - STALL_TIMEOUT;
+        player.poll_track().await;
+        assert!(player.state.current.is_none());
+        assert_eq!(player.state.queue.front().unwrap().id, 777);
+        assert_eq!(player.state.queue.front().unwrap().stalls, 1);
+        drop(sender);
+    }
+
+    #[tokio::test]
+    async fn genuine_silent_pcm_promotes_starting_and_resets_stall_clock_below_one_second() {
+        let mut player = offline_player();
+        let (input, worker) = player::input(std::io::Cursor::new(vec![0; 8 * 100])).unwrap();
+        worker.prefill().await;
+        let mut parsed = install_pcm(&mut player, input, worker);
+        assert!(!player.state.current.as_ref().unwrap().started);
+        parsed.format.next_packet().unwrap();
+        player.progress_at = Instant::now() - STALL_TIMEOUT;
+        player.poll_track().await;
+        let current = player.state.current.as_ref().unwrap();
+        assert!(current.started);
+        assert_eq!(current.delivered_frames, 100);
+        assert_eq!(player.state.position, 0);
+        assert!(player.progress_at.elapsed() < TICK);
+        player.end_current();
+    }
+
+    #[tokio::test]
+    async fn displayed_position_uses_delivered_frames_instead_of_production_or_silence() {
+        let mut player = offline_player();
+        let (input, worker) = player::input(std::io::Cursor::new(vec![0; 8 * 48_000])).unwrap();
+        worker.prefill().await;
+        let mut parsed = install_pcm(&mut player, input, worker);
+        player.poll_track().await;
+        assert_eq!(player.state.position, 0);
+        assert!(!player.state.current.as_ref().unwrap().started);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while player.state.current.as_ref().unwrap().audio.progress().0 < 48_000 {
+            assert!(Instant::now() < deadline);
+            parsed.format.next_packet().unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        player.poll_track().await;
+        assert_eq!(player.state.position, 1);
+        assert_eq!(
+            player.state.current.as_ref().unwrap().delivered_frames,
+            48_000
+        );
+        player.end_current();
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_exclude_paused_time_from_watchdog() {
+        let mut player = offline_player();
+        let (sender, source) = player::tests::source();
+        let (input, worker) = player::input(source).unwrap();
+        let _parsed = install_pcm(&mut player, input, worker);
+        let (reply, result) = oneshot::channel();
+        player.handle(Command::Pause { reply }).await;
+        assert!(result.await.unwrap());
+        player.settle = None;
+        player.progress_at = Instant::now() - STALL_TIMEOUT * 2;
+        player.poll_track().await;
+        assert!(player.state.current.is_some());
+        assert_eq!(player.state.current.as_ref().unwrap().audio.progress().0, 0);
+        let (reply, result) = oneshot::channel();
+        player.handle(Command::Resume { reply }).await;
+        assert!(result.await.unwrap());
+        assert!(player.progress_at.elapsed() < TICK);
+        player.settle = None;
+        player.poll_track().await;
+        assert!(player.state.current.is_some());
+        player.progress_at = Instant::now() - STALL_TIMEOUT;
+        player.poll_track().await;
+        assert!(player.state.current.is_none());
+        drop(sender);
+    }
+
+    #[tokio::test]
+    async fn requeue_and_replacement_pipeline_reset_delivery_and_starting() {
+        let mut player = offline_player();
+        let (input, worker) = player::input(std::io::Cursor::new(vec![0; 8 * 100])).unwrap();
+        worker.prefill().await;
+        let mut old = install_pcm(&mut player, input, worker);
+        old.format.next_packet().unwrap();
+        player.poll_track().await;
+        assert!(player.state.current.as_ref().unwrap().started);
+        player.requeue_current();
+        assert_eq!(player.state.position, 0);
+        assert_eq!(player.state.queue.front().unwrap().id, 777);
+        assert_eq!(player.state.queue.front().unwrap().stalls, 0);
+        let (sender, source) = player::tests::source();
+        let (input, worker) = player::input(source).unwrap();
+        let mut replacement = install_pcm(&mut player, input, worker);
+        replacement.format.next_packet().unwrap();
+        player.poll_track().await;
+        assert!(!player.state.current.as_ref().unwrap().started);
+        assert_eq!(player.state.current.as_ref().unwrap().delivered_frames, 0);
+        assert_eq!(player.state.position, 0);
+        player.end_current();
+        drop(sender);
+    }
+
+    #[tokio::test]
+    async fn worker_failure_is_terminal_even_without_songbird_status() {
+        let mut player = offline_player();
+        let (sender, source) = player::tests::source();
+        sender
+            .send(Err(std::io::Error::other("failed producer")))
+            .unwrap();
+        let (input, worker) = player::input(source).unwrap();
+        worker.prefill().await;
+        let _parsed = install_pcm(&mut player, input, worker);
+        player.poll_track().await;
+        assert!(player.state.current.is_none());
+        assert!(player.state.queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prefill_completion_rejects_old_playback_and_generation_and_preserves_pause() {
+        let mut player = offline_player();
+        player.call = Some(gateway_call(&player, "session").await);
+        player.driver_ready = true;
+        let (old_input, old_worker) =
+            player::input(std::io::Cursor::new(Vec::<u8>::new())).unwrap();
+        let stale = AudioTrack::new(old_input);
+        old_worker.dispose(Vec::new());
+        let (input, worker) = player::input(std::io::Cursor::new(vec![0; 8 * 100])).unwrap();
+        worker.prefill().await;
+        let prepared = AudioTrack::new(input);
+        let playback_id = prepared.uuid.to_string();
+        player.state.current = Some(Current {
+            track: track(777, "prepared"),
+            handle: None,
+            playback_id: playback_id.clone(),
+            audio: worker,
+            delivered_frames: 0,
+            children: Vec::new(),
+            started: false,
+            logged_status_timeout: false,
+        });
+        player
+            .event(Some(PlayerEvent::Prepared {
+                generation: player.generation,
+                track_id: 777,
+                audio: stale,
+            }))
+            .await;
+        assert!(player.state.current.as_ref().unwrap().handle.is_none());
+        assert_eq!(
+            player.state.current.as_ref().unwrap().playback_id,
+            playback_id
+        );
+        let (stale_input, stale_worker) =
+            player::input(std::io::Cursor::new(Vec::<u8>::new())).unwrap();
+        player
+            .event(Some(PlayerEvent::Prepared {
+                generation: player.generation.wrapping_sub(1),
+                track_id: 777,
+                audio: AudioTrack::new(stale_input),
+            }))
+            .await;
+        stale_worker.dispose(Vec::new());
+        assert!(player.state.current.as_ref().unwrap().handle.is_none());
+        let (reply, result) = oneshot::channel();
+        player.handle(Command::Pause { reply }).await;
+        assert!(result.await.unwrap());
+        player
+            .event(Some(PlayerEvent::Prepared {
+                generation: player.generation,
+                track_id: 777,
+                audio: prepared,
+            }))
+            .await;
+        assert!(player.state.current.as_ref().unwrap().handle.is_some());
+        assert!(player.state.paused);
+        assert_eq!(player.state.current.as_ref().unwrap().audio.progress().0, 0);
+        player.end_current();
+    }
+
+    #[tokio::test]
+    async fn prefill_completion_without_a_ready_driver_requeues_the_same_track() {
+        for has_call in [false, true] {
+            let mut player = offline_player();
+            if has_call {
+                player.call = Some(gateway_call(&player, "session").await);
+            }
+            let (input, worker) = player::input(std::io::Cursor::new(vec![0; 8 * 100])).unwrap();
+            worker.prefill().await;
+            let prepared = AudioTrack::new(input);
+            player.state.current = Some(Current {
+                track: track(777, "prepared"),
+                handle: None,
+                playback_id: prepared.uuid.to_string(),
+                audio: worker,
+                delivered_frames: 0,
+                children: Vec::new(),
+                started: false,
+                logged_status_timeout: false,
+            });
+            player
+                .event(Some(PlayerEvent::Prepared {
+                    generation: player.generation,
+                    track_id: 777,
+                    audio: prepared,
+                }))
+                .await;
+            assert!(player.state.current.is_none());
+            assert_eq!(player.state.queue.len(), 1);
+            assert_eq!(player.state.queue.front().unwrap().id, 777);
+            assert_eq!(player.state.queue.front().unwrap().stalls, 0);
+            assert_eq!(player.state.position, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_worker_error_during_status_request_overrides_normal_completion() {
+        let (sender, source) = player::tests::source();
+        sender.send(Ok(vec![0; 8 * 100])).unwrap();
+        sender
+            .send(Err(std::io::Error::other("terminal producer failure")))
+            .unwrap();
+        let (input, worker) = player::input(source).unwrap();
+        worker.prefill().await;
+        let mut parsed = player::tests::parsed(input);
+        parsed.format.next_packet().unwrap();
+        assert_eq!(worker.progress(), (100, None));
+
+        let status = async {
+            assert!(parsed.format.next_packet().is_err());
+            Ok(Ok(TrackState {
+                playing: PlayMode::End,
+                ..TrackState::default()
+            }))
+        };
+        assert!(matches!(
+            classify_track_poll(status.await, worker.progress().1),
+            TrackPoll::PcmError(error) if error == "terminal producer failure"
+        ));
+        worker.dispose(Vec::new());
+    }
+
+    #[test]
+    fn track_errors_are_not_mistaken_for_normal_ends() {
+        assert!(matches!(
+            classify_track_poll(Ok(Err(ControlError::Dropped)), None),
+            TrackPoll::Errored
+        ));
+        assert!(matches!(
+            classify_track_poll(
+                Ok(Ok(TrackState {
+                    playing: PlayMode::End,
+                    ..TrackState::default()
+                })),
+                None,
+            ),
+            TrackPoll::Finished
+        ));
+    }
+
+    #[tokio::test]
     async fn elapsed_status_request_does_not_finish_playback() {
         let info = tokio::time::timeout(Duration::from_millis(1), std::future::pending()).await;
-        assert!(matches!(classify_track_poll(info), TrackPoll::TimedOut));
+        assert!(matches!(
+            classify_track_poll(info, None),
+            TrackPoll::TimedOut
+        ));
     }
 
     #[test]
@@ -1291,11 +2603,11 @@ mod tests {
             ..TrackState::default()
         };
         assert!(matches!(
-            classify_track_poll(Ok(Ok(ended))),
+            classify_track_poll(Ok(Ok(ended)), None),
             TrackPoll::Finished
         ));
         assert!(matches!(
-            classify_track_poll(Ok(Err(ControlError::Finished))),
+            classify_track_poll(Ok(Err(ControlError::Finished)), None),
             TrackPoll::Finished
         ));
     }

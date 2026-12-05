@@ -2,19 +2,25 @@
 //!
 //! Playback is `yt-dlp <url> | ffmpeg -f f32le 48k stereo`. Both binaries must be on `PATH`.
 
-use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind, Read};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use url::Url;
 
 use crate::logger::root;
 
 pub(super) const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const AUDIO_FORMAT: &str = "bestaudio";
+const MAX_SOUNDCLOUD_REDIRECTS: usize = 5;
+const MAX_METADATA_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DIAGNOSTIC_LINE_BYTES: usize = 1024;
+const MAX_DIAGNOSTIC_LINES: usize = 4;
 
 /// A track the queue can play. `duration` and `thumbnail` are optional.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +42,7 @@ struct Dump {
 enum Source {
     Youtube(String),
     SoundCloud(String),
+    SoundCloudShort(Url),
     Spotify(String),
 }
 
@@ -97,6 +104,7 @@ impl Source {
                 }
                 Some(Self::SoundCloud(format!("https://soundcloud.com/{path}")))
             }
+            "on.soundcloud.com" if valid_slug(path) => Some(Self::SoundCloudShort(url)),
             "open.spotify.com" => {
                 let path = match path.split_once('/') {
                     Some((locale, rest))
@@ -120,7 +128,7 @@ impl Source {
         match self {
             Self::Youtube(url) => Some(("youtube", "Youtube", url)),
             Self::SoundCloud(url) => Some(("soundcloud", "Soundcloud", url)),
-            Self::Spotify(_) => None,
+            Self::SoundCloudShort(_) | Self::Spotify(_) => None,
         }
     }
 }
@@ -138,44 +146,178 @@ pub(super) fn video_url(id: &str) -> Option<String> {
 
 /// Resolves metadata before the track is queued.
 pub async fn resolve(url: &str) -> Result<TrackInfo> {
-    let source = Source::parse(url)
-        .context("use a single YouTube, SoundCloud or Spotify track link (not a collection)")?;
-    if let Source::Spotify(id) = source {
-        return super::spotify::resolve(&id).await;
-    }
+    let source = match Source::parse(url)
+        .context("use a single YouTube, SoundCloud or Spotify track link (not a collection)")?
+    {
+        Source::Spotify(id) => return super::spotify::resolve(&id).await,
+        Source::SoundCloudShort(url) => {
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| anyhow!("could not create SoundCloud short-link client"))?;
+            Source::SoundCloud(expand_soundcloud(&client, url, METADATA_TIMEOUT).await?)
+        }
+        source => source,
+    };
     let (extractor, extractor_key, url) =
         source.playback().context("unsupported playback source")?;
     let dump = metadata(extractor, &["--no-playlist", "--flat-playlist"], &url).await?;
     single_track(&dump, extractor_key, url)
 }
 
+async fn expand_soundcloud(
+    client: &reqwest::Client,
+    mut url: Url,
+    timeout: Duration,
+) -> Result<String> {
+    tokio::time::timeout(timeout, async {
+        let mut visited = Vec::new();
+        loop {
+            url.set_fragment(None);
+            match Source::parse(url.as_str()) {
+                Some(Source::SoundCloud(canonical)) => return Ok(canonical),
+                Some(Source::SoundCloudShort(_)) => {}
+                _ => bail!("SoundCloud short link did not lead to a single SoundCloud track"),
+            }
+            ensure!(
+                !visited.contains(&url),
+                "SoundCloud short-link redirect loop"
+            );
+            ensure!(
+                visited.len() < MAX_SOUNDCLOUD_REDIRECTS,
+                "SoundCloud short link has too many redirects"
+            );
+            visited.push(url.clone());
+            let response = client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(|_| anyhow!("SoundCloud short-link request failed"))?;
+            ensure!(
+                matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308),
+                "SoundCloud short link returned HTTP {} instead of a track redirect",
+                response.status().as_u16()
+            );
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.trim().is_empty())
+                .context("SoundCloud short-link redirect has no valid Location")?;
+            url = url
+                .join(location)
+                .map_err(|_| anyhow!("SoundCloud short-link redirect has an invalid URL"))?;
+        }
+    })
+    .await
+    .context("SoundCloud short-link lookup timed out")?
+}
+
 fn extractor_selector(extractor: &str) -> String {
     format!(r"-all,^(?:{extractor})(?:\+.+)?$")
 }
 
-pub(super) async fn metadata(extractor: &str, flags: &[&str], target: &str) -> Result<Value> {
-    let output = tokio::time::timeout(
-        METADATA_TIMEOUT,
-        tokio::process::Command::new("yt-dlp")
-            .kill_on_drop(true)
-            .args(["--use-extractors", &extractor_selector(extractor)])
-            .args(["--dump-single-json", "--simulate", "--no-warnings"])
-            .args(flags)
-            .args(["--", target])
-            .stdin(Stdio::null())
-            .output(),
-    )
-    .await
-    .context("yt-dlp metadata lookup timed out")?
-    .context("failed to run yt-dlp; is it installed?")?;
+fn ytdlp_command(extractor: &str) -> Command {
+    let mut command = Command::new("yt-dlp");
+    command
+        .args(["--use-extractors", &extractor_selector(extractor)])
+        .args(["--no-colors", "--no-progress"])
+        .stdin(Stdio::null());
+    command
+}
 
-    if !output.status.success() {
-        bail!(
-            "yt-dlp could not resolve the track: {}",
-            last_line(&output.stderr)
-        );
+pub(super) async fn metadata(extractor: &str, flags: &[&str], target: &str) -> Result<Value> {
+    let mut child = tokio::process::Command::from(ytdlp_command(extractor))
+        .kill_on_drop(true)
+        .args(["--dump-single-json", "--simulate"])
+        .args(flags)
+        .args(["--", target])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to run yt-dlp; is it installed?")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("yt-dlp stdout is unavailable")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("yt-dlp stderr is unavailable")?;
+    let mut diagnostics = Diagnostics::new("yt-dlp");
+    let output = tokio::time::timeout(METADATA_TIMEOUT, async {
+        tokio::try_join!(
+            read_metadata_output(stdout),
+            read_diagnostics(stderr, &mut diagnostics),
+            child.wait()
+        )
+    })
+    .await;
+    diagnostics.finish_line();
+    diagnostics.log("metadata");
+    let (stdout, (), status) = match output {
+        Err(_) => {
+            root().scope("music").warn("yt-dlp metadata timed out");
+            bail!("yt-dlp metadata lookup timed out");
+        }
+        Ok(Err(error)) => {
+            root()
+                .scope("music")
+                .warn("could not read yt-dlp metadata output");
+            return Err(error).context("could not read yt-dlp metadata output");
+        }
+        Ok(Ok(output)) => output,
+    };
+    if !status.success() {
+        root()
+            .scope("music")
+            .warn(format!("yt-dlp metadata failed ({status})"));
+        bail!("yt-dlp could not resolve the track ({status}); see music diagnostics");
     }
-    serde_json::from_slice(&output.stdout).context("yt-dlp returned unexpected metadata")
+    match serde_json::from_slice(&stdout) {
+        Ok(value) => {
+            root().scope("music").debug("yt-dlp metadata completed");
+            Ok(value)
+        }
+        Err(_) => {
+            root()
+                .scope("music")
+                .warn("yt-dlp metadata was not valid JSON");
+            bail!("yt-dlp returned unexpected metadata");
+        }
+    }
+}
+
+async fn read_metadata_output(mut reader: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let size = reader.read(&mut chunk).await?;
+        if size == 0 {
+            return Ok(output);
+        }
+        if size > MAX_METADATA_BYTES - output.len() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "yt-dlp metadata exceeded the output limit",
+            ));
+        }
+        output.extend_from_slice(&chunk[..size]);
+    }
+}
+
+async fn read_diagnostics(
+    mut reader: impl AsyncRead + Unpin,
+    diagnostics: &mut Diagnostics,
+) -> io::Result<()> {
+    let mut chunk = [0; 8192];
+    loop {
+        let size = reader.read(&mut chunk).await?;
+        if size == 0 {
+            return Ok(());
+        }
+        diagnostics.push(&chunk[..size]);
+    }
 }
 
 pub(super) async fn verify_youtube_audio(url: String) -> Result<TrackInfo> {
@@ -214,7 +356,8 @@ fn single_track(value: &Value, extractor_key: &str, url: String) -> Result<Track
             && value["extractor_key"] == extractor_key,
         "yt-dlp did not return a single track from the expected source"
     );
-    let dump = Dump::deserialize(value).context("yt-dlp returned unexpected track metadata")?;
+    let dump = Dump::deserialize(value)
+        .map_err(|_| anyhow!("yt-dlp returned unexpected track metadata"))?;
     Ok(TrackInfo {
         url,
         title: super::dashboard::safe_title(dump.title.as_deref().unwrap_or("Untitled")),
@@ -242,17 +385,8 @@ pub fn spawn(url: &str) -> Result<Pipeline> {
         .and_then(Source::playback)
         .filter(|(_, _, canonical)| canonical == url)
         .context("invalid playback URL")?;
-    let mut downloader = Command::new("yt-dlp")
-        .args(["--use-extractors", &extractor_selector(extractor)])
-        .args([
-            "--no-playlist",
-            "--quiet",
-            "--no-warnings",
-            "-f",
-            AUDIO_FORMAT,
-            "-o",
-            "-",
-        ])
+    let mut downloader = ytdlp_command(extractor)
+        .args(["--no-playlist", "--quiet", "-f", AUDIO_FORMAT, "-o", "-"])
         .args(["--", &canonical_url])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -264,7 +398,7 @@ pub fn spawn(url: &str) -> Result<Pipeline> {
         bail!("yt-dlp stdout is unavailable");
     };
     if let Some(stderr) = downloader.stderr.take() {
-        log_lines(stderr, "yt-dlp");
+        log_stderr(stderr, "yt-dlp");
     }
 
     let mut decoder = match Command::new("ffmpeg")
@@ -301,7 +435,7 @@ pub fn spawn(url: &str) -> Result<Pipeline> {
         bail!("ffmpeg stdout is unavailable");
     };
     if let Some(stderr) = decoder.stderr.take() {
-        log_lines(stderr, "ffmpeg");
+        log_stderr(stderr, "ffmpeg");
     }
     Ok(Pipeline {
         audio,
@@ -319,54 +453,133 @@ pub fn dispose(children: Vec<Child>) {
     }
 }
 
-/// MediaSource over ffmpeg's stdout. A pipe cannot seek, so songbird streams it forward only.
-pub struct RawAudio(pub ChildStdout);
-
-impl Read for RawAudio {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
+struct Diagnostics {
+    program: &'static str,
+    line: Vec<u8>,
+    truncated: bool,
+    warnings: Vec<String>,
+    tail: VecDeque<String>,
+    omitted: bool,
 }
 
-impl io::Seek for RawAudio {
-    fn seek(&mut self, _: io::SeekFrom) -> io::Result<u64> {
-        Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "raw audio pipe cannot seek",
-        ))
-    }
-}
-
-impl songbird::input::core::io::MediaSource for RawAudio {
-    fn is_seekable(&self) -> bool {
-        false
+impl Diagnostics {
+    fn new(program: &'static str) -> Self {
+        Self {
+            program,
+            line: Vec::new(),
+            truncated: false,
+            warnings: Vec::new(),
+            tail: VecDeque::new(),
+            omitted: false,
+        }
     }
 
-    fn byte_len(&self) -> Option<u64> {
-        None
-    }
-}
-
-fn log_lines(stderr: ChildStderr, program: &'static str) {
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let line = line.trim();
-            if !line.is_empty() {
-                root().scope("music").warn(format!("{program}: {line}"));
+    fn push(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if matches!(byte, b'\n' | b'\r') {
+                self.finish_line();
+            } else if self.line.len() < MAX_DIAGNOSTIC_LINE_BYTES {
+                self.line.push(byte);
+            } else {
+                self.truncated = true;
             }
         }
-    });
+    }
+
+    fn finish_line(&mut self) {
+        let text = String::from_utf8_lossy(&self.line);
+        let text = text.trim();
+        let warning = text.starts_with("WARNING:");
+        if !text.is_empty() && (self.program != "yt-dlp" || warning || text.starts_with("ERROR:")) {
+            let mut message = sanitize_diagnostic(text);
+            if self.truncated {
+                message.push_str(" [truncated]");
+            }
+            if warning && self.warnings.len() < MAX_DIAGNOSTIC_LINES {
+                self.warnings.push(message);
+            } else {
+                if self.tail.len() == MAX_DIAGNOSTIC_LINES {
+                    self.tail.pop_front();
+                    self.omitted = true;
+                }
+                self.tail.push_back(message);
+            }
+        }
+        self.line.clear();
+        self.truncated = false;
+    }
+
+    fn log(&self, phase: &str) {
+        let logger = root().scope("music");
+        for line in self.warnings.iter().chain(&self.tail) {
+            logger.warn(format!("{} {phase}: {line}", self.program));
+        }
+        if self.omitted {
+            logger.warn(format!(
+                "{} {phase}: additional diagnostics omitted",
+                self.program
+            ));
+        }
+    }
 }
 
-fn last_line(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    let line = text
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("unknown error")
-        .trim();
-    line.chars().take(300).collect()
+fn sanitize_diagnostic(text: &str) -> String {
+    let lowercase = text.to_ascii_lowercase();
+    for sensitive in [
+        "cookie",
+        "token",
+        "password",
+        "authorization",
+        "secret",
+        "signature",
+        "proxy",
+        "config",
+    ] {
+        if lowercase.contains(sensitive) {
+            let level = if text.starts_with("WARNING:") {
+                "WARNING"
+            } else {
+                "ERROR"
+            };
+            return format!("{level}: diagnostic mentioning {sensitive} omitted");
+        }
+    }
+    text.split_whitespace()
+        .map(|word| {
+            if word.contains("://") || word.starts_with("//") {
+                "[URL]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_DIAGNOSTIC_LINE_BYTES)
+        .collect()
+}
+
+fn log_stderr(mut stderr: ChildStderr, program: &'static str) {
+    std::thread::spawn(move || {
+        let mut diagnostics = Diagnostics::new(program);
+        let mut chunk = [0; 8192];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(size) => diagnostics.push(&chunk[..size]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    root()
+                        .scope("music")
+                        .warn(format!("could not read {program} playback diagnostics"));
+                    break;
+                }
+            }
+        }
+        diagnostics.finish_line();
+        diagnostics.log("playback");
+    });
 }
 
 #[cfg(test)]
@@ -433,7 +646,6 @@ mod tests {
             );
         }
         for url in [
-            "https://on.soundcloud.com/shortlink",
             "https://soundcloud.com/a",
             "https://soundcloud.com/a/sets",
             "https://soundcloud.com/a/sets/b",
@@ -476,6 +688,10 @@ mod tests {
         dump["entries"] = serde_json::json!([]);
         assert!(single_track(&dump, "Soundcloud", url.into()).is_err());
         for invalid in [
+            "https://on.soundcloud.com/shortlink",
+            "http://soundcloud.com/a/b",
+            "https://m.soundcloud.com/a/b",
+            "https://soundcloud.com/a/b?si=share",
             "https://youtu.be/dQw4w9WgXcQ",
             "https://example.test/",
             "https://open.spotify.com/track/1JSTJqkT5qHq8MDJnJbRE1",
@@ -532,30 +748,397 @@ mod tests {
     #[ignore = "requires public network access, yt-dlp and ffmpeg"]
     async fn public_track_smoke() -> Result<()> {
         for link in [
+            "https://www.youtube.com/watch?v=Y767LSz8-Us",
             "https://soundcloud.com/monstercat/pegboard-nerds-disconnected",
             "https://open.spotify.com/track/1JSTJqkT5qHq8MDJnJbRE1",
+            "https://open.spotify.com/track/5p7wzpasI6uYdGJP7CUYQf",
         ] {
             let track = resolve(link).await?;
-            let Pipeline {
-                mut audio,
-                children,
-            } = spawn(&track.url)?;
-            let read = tokio::task::spawn_blocking(move || {
-                let mut pcm = vec![0; 48_000 * 2 * size_of::<f32>()];
-                audio.read_exact(&mut pcm)?;
-                Ok::<_, io::Error>(pcm.iter().any(|&byte| byte != 0))
-            });
-            let result = tokio::time::timeout(Duration::from_secs(30), read).await;
-            dispose(children);
-            ensure!(result???, "expected non-silent PCM for {link}");
-            println!("{}: one second of PCM from {}", track.title, track.url);
+            let Pipeline { audio, children } = spawn(&track.url)?;
+            let (input, worker) = match super::super::player::input(audio) {
+                Ok(value) => value,
+                Err(error) => {
+                    dispose(children);
+                    return Err(error.into());
+                }
+            };
+            let result =
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    worker.prefill().await;
+                    let songbird::input::Input::Live(
+                        songbird::input::LiveInput::Parsed(mut parsed),
+                        _,
+                    ) = input
+                    else {
+                        bail!("expected parsed PCM input");
+                    };
+                    let mut nonzero = false;
+                    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+                    while worker.progress().0 < 48_000 {
+                        ticker.tick().await;
+                        let packet = parsed.format.next_packet()?;
+                        nonzero |= packet.data.iter().any(|&byte| byte != 0);
+                    }
+                    ensure!(nonzero, "expected non-silent PCM for {link}");
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await;
+            let cleanup = worker.dispose(children);
+            tokio::task::spawn_blocking(move || cleanup.join())
+                .await?
+                .map_err(|_| anyhow!("PCM cleanup thread panicked"))?;
+            result??;
+            println!(
+                "{}: one second of buffered PCM from {}",
+                track.title, track.url
+            );
         }
         Ok(())
     }
 
     #[test]
-    fn last_line_skips_blank_trailing_lines() {
-        assert_eq!(last_line(b"warning\nERROR: nope\n\n"), "ERROR: nope");
-        assert_eq!(last_line(b""), "unknown error");
+    fn short_links_are_resolvable_but_never_playback_sources() {
+        for value in [
+            "https://on.soundcloud.com/shortlink",
+            "http://on.soundcloud.com/short-link_1/?si=share#fragment",
+        ] {
+            let source = Source::parse(value).unwrap();
+            assert!(matches!(source, Source::SoundCloudShort(_)));
+            assert!(source.playback().is_none());
+        }
+        for value in [
+            "https://on.soundcloud.com/",
+            "https://on.soundcloud.com/a/b",
+            "https://on.soundcloud.com/a%2Fb",
+            "https://on.soundcloud.com.evil.example/link",
+            "https://www.on.soundcloud.com/link",
+            "https://user@on.soundcloud.com/link",
+            "https://user:password@on.soundcloud.com/link",
+            "https://on.soundcloud.com:8443/link",
+            "ftp://on.soundcloud.com/link",
+        ] {
+            assert_eq!(Source::parse(value), None, "accepted {value}");
+        }
+    }
+
+    fn redirect(location: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    async fn follow_fixture(
+        responses: Vec<(Duration, String)>,
+        budget: Duration,
+    ) -> (Result<String>, Vec<String>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .resolve("on.soundcloud.com", listener.local_addr().unwrap())
+            .build()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (delay, response) in responses {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let mut bytes = [0; 1024];
+                    let size = socket.read(&mut bytes).await.unwrap();
+                    assert!(size > 0 && request.len() + size <= 4096);
+                    request.extend_from_slice(&bytes[..size]);
+                }
+                requests.push(
+                    String::from_utf8(request)
+                        .unwrap()
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                );
+                tokio::time::sleep(delay).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+            requests
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            expand_soundcloud(
+                &client,
+                Url::parse("http://on.soundcloud.com/start#initial").unwrap(),
+                budget,
+            ),
+        )
+        .await
+        .expect("redirect lookup must have a finite deadline");
+        (result, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn expands_relative_redirects_and_stops_before_requesting_canonical_track() {
+        let (result, requests) = follow_fixture(
+            vec![
+                (Duration::ZERO, redirect("next?si=share#fragment")),
+                (
+                    Duration::ZERO,
+                    redirect("//m.soundcloud.com/artist/track/?si=secret#t=10"),
+                ),
+            ],
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(result.unwrap(), "https://soundcloud.com/artist/track");
+        assert_eq!(
+            requests,
+            ["GET /start HTTP/1.1", "GET /next?si=share HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_redirect_destinations_before_requesting_them() {
+        for location in [
+            "https://soundcloud.com.evil.example/a/b",
+            "https://example.invalid/a/b",
+            "http://127.0.0.1/a/b",
+            "https://user:password@soundcloud.com/a/b",
+            "https://user@on.soundcloud.com/next",
+            "https://soundcloud.com:8443/a/b",
+            "http://on.soundcloud.com:8080/next",
+            "ftp://soundcloud.com/a/b",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://open.spotify.com/track/1JSTJqkT5qHq8MDJnJbRE1",
+            "https://soundcloud.com/a",
+            "https://soundcloud.com/a/sets",
+            "https://soundcloud.com/a/sets/b",
+            "https://on.soundcloud.com/",
+        ] {
+            let (result, requests) = follow_fixture(
+                vec![(Duration::ZERO, redirect(location))],
+                Duration::from_secs(1),
+            )
+            .await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("single SoundCloud track"),
+                "accepted {location}"
+            );
+            assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_redirect_loops_bad_headers_http_and_transport_errors() {
+        for (response, expected) in [
+            (redirect("/start#different"), "redirect loop"),
+            (redirect("http://["), "invalid URL"),
+            (redirect(""), "no valid Location"),
+            (redirect("/\u{80}"), "no valid Location"),
+            (
+                "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n".into(),
+                "no valid Location",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(),
+                "HTTP 200",
+            ),
+            (
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(),
+                "HTTP 404",
+            ),
+            (
+                "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n".into(),
+                "HTTP 304",
+            ),
+            (String::new(), "request failed"),
+        ] {
+            let (result, requests) =
+                follow_fixture(vec![(Duration::ZERO, response)], Duration::from_secs(1)).await;
+            assert!(
+                result.unwrap_err().to_string().contains(expected),
+                "expected {expected}"
+            );
+            assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn limits_redirect_hops_but_accepts_a_track_at_the_limit() {
+        for terminal_track in [false, true] {
+            let responses = (0..MAX_SOUNDCLOUD_REDIRECTS)
+                .map(|hop| {
+                    let location = if terminal_track && hop == MAX_SOUNDCLOUD_REDIRECTS - 1 {
+                        "https://www.soundcloud.com/artist/track".to_owned()
+                    } else {
+                        format!("/next{hop}")
+                    };
+                    let status = [301, 302, 303, 307, 308][hop % 5];
+                    (
+                        Duration::ZERO,
+                        redirect(&location).replacen("302", &status.to_string(), 1),
+                    )
+                })
+                .collect();
+            let (result, requests) = follow_fixture(responses, Duration::from_secs(1)).await;
+            assert_eq!(requests.len(), MAX_SOUNDCLOUD_REDIRECTS);
+            if terminal_track {
+                assert_eq!(result.unwrap(), "https://soundcloud.com/artist/track");
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("too many redirects")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_timeout_covers_the_whole_chain() {
+        let responses = ["/second", "/third", "https://soundcloud.com/artist/track"]
+            .into_iter()
+            .map(|location| (Duration::from_millis(200), redirect(location)))
+            .collect();
+        let (result, requests) = follow_fixture(responses, Duration::from_millis(500)).await;
+        assert_eq!(requests.len(), 3);
+        assert!(result.unwrap_err().to_string().contains("lookup timed out"));
+    }
+
+    #[tokio::test]
+    async fn metadata_stdout_is_bounded() {
+        let mut bytes = vec![b' '; MAX_METADATA_BYTES];
+        assert_eq!(
+            read_metadata_output(&bytes[..]).await.unwrap().len(),
+            MAX_METADATA_BYTES
+        );
+        bytes.push(b' ');
+        let error = read_metadata_output(&bytes[..]).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("output limit"));
+    }
+
+    #[tokio::test]
+    async fn stderr_is_drained_with_bounded_lines_and_retains_warnings_after_invalid_utf8() {
+        let mut bytes = b"WARNING: missing runtime \xff\nERROR: ".to_vec();
+        bytes.extend(std::iter::repeat_n(b'x', 128 * MAX_DIAGNOSTIC_LINE_BYTES));
+        bytes.extend_from_slice(b"\n[debug] user config: password=secret\n");
+        for index in 0..100 {
+            bytes.extend_from_slice(format!("ERROR: failure {index}\n").as_bytes());
+        }
+        bytes.extend_from_slice(b"WARNING: useful late warning\r\nERROR: final failure");
+        let mut reader = io::Cursor::new(bytes);
+        let mut diagnostics = Diagnostics::new("yt-dlp");
+        read_diagnostics(&mut reader, &mut diagnostics)
+            .await
+            .unwrap();
+        diagnostics.finish_line();
+        assert_eq!(reader.position() as usize, reader.get_ref().len());
+        assert!(diagnostics.warnings[0].contains('\u{fffd}'));
+        assert!(
+            diagnostics
+                .warnings
+                .iter()
+                .any(|line| line.contains("useful late warning"))
+        );
+        assert_eq!(diagnostics.tail.back().unwrap(), "ERROR: final failure");
+        assert!(diagnostics.omitted);
+        assert!(diagnostics.warnings.len() <= MAX_DIAGNOSTIC_LINES);
+        assert_eq!(diagnostics.tail.len(), MAX_DIAGNOSTIC_LINES);
+        assert!(
+            diagnostics
+                .warnings
+                .iter()
+                .chain(&diagnostics.tail)
+                .all(|line| line.len() <= 3 * MAX_DIAGNOSTIC_LINE_BYTES + 12)
+        );
+        assert!(diagnostics.line.capacity() <= MAX_DIAGNOSTIC_LINE_BYTES);
+    }
+
+    #[test]
+    fn stderr_bounds_warning_floods_and_truncates_unterminated_lines() {
+        let mut diagnostics = Diagnostics::new("yt-dlp");
+        diagnostics.push(b"WARNING: first useful warning\n");
+        for _ in 0..100 {
+            diagnostics.push(b"WARNING: repeated warning\r");
+        }
+        diagnostics.push(b"ERROR: ");
+        diagnostics.push(&vec![b'x'; MAX_DIAGNOSTIC_LINE_BYTES * 16]);
+        diagnostics.finish_line();
+        assert_eq!(diagnostics.warnings.len(), MAX_DIAGNOSTIC_LINES);
+        assert_eq!(diagnostics.tail.len(), MAX_DIAGNOSTIC_LINES);
+        assert!(diagnostics.warnings[0].contains("first useful warning"));
+        assert!(diagnostics.tail.back().unwrap().ends_with(" [truncated]"));
+
+        let mut decoder = Diagnostics::new("ffmpeg");
+        decoder.push(b"[in#0] Invalid data \xff\nError opening input pipe:0");
+        decoder.finish_line();
+        assert_eq!(decoder.tail.len(), 2);
+        assert!(decoder.tail[0].contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn diagnostics_hide_urls_and_sensitive_configuration() {
+        assert_eq!(
+            sanitize_diagnostic("WARNING: download failed for https://media.example/a?x=private"),
+            "WARNING: download failed for [URL]"
+        );
+        for text in [
+            "WARNING: cookie value=private",
+            "ERROR: config ['--password', 'private']",
+            "ERROR: https://media.example/?signature=private",
+            "WARNING: Authorization: Bearer private",
+        ] {
+            let safe = sanitize_diagnostic(text);
+            assert!(!safe.contains("private"));
+            assert!(safe.contains("omitted"));
+        }
+        let mut diagnostics = Diagnostics::new("yt-dlp");
+        diagnostics.push(b"[debug] config private\nprivate unclassified output\n");
+        assert!(diagnostics.warnings.is_empty() && diagnostics.tail.is_empty());
+
+        let error = single_track(
+            &serde_json::json!({
+                "extractor_key": "Soundcloud",
+                "duration": "https://media.example/?signature=private"
+            }),
+            "Soundcloud",
+            "https://soundcloud.com/a/b".into(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "yt-dlp returned unexpected track metadata"
+        );
+    }
+
+    #[test]
+    fn shared_command_preserves_config_discovery_and_restricted_extractors() {
+        for extractor in ["youtube", "soundcloud", "youtube:search"] {
+            let command = ytdlp_command(extractor);
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            assert_eq!(args[0], "--use-extractors");
+            assert_eq!(args[1], extractor_selector(extractor));
+            assert!(args.contains(&"--no-colors"));
+            for forbidden in [
+                "--ignore-config",
+                "--config-locations",
+                "--no-warnings",
+                "--verbose",
+            ] {
+                assert!(!args.contains(&forbidden));
+            }
+        }
     }
 }

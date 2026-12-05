@@ -27,7 +27,8 @@ a number to remove that position in the live queue. Autocomplete and dashboard p
 Discord interaction ID that added the track, not its position. A stale pick removes nothing,
 even after a restart. Playback uses `yt-dlp` and `ffmpeg`.
 
-Only single tracks are supported. Use full `soundcloud.com/artist/track` links for SoundCloud.
+Only single tracks are supported, including `on.soundcloud.com` short links. Short links must
+redirect to a full SoundCloud track URL.
 Spotify links play audio from YouTube, not Spotify. The bot picks the closest match by title,
 artist and duration, which doesn't guarantee the same recording. If there is no close match or
 the chosen video has no playable audio, the track isn't queued.
@@ -132,6 +133,46 @@ then repeat `docker run` above. `docker start` reuses the old environment and im
 
 discord intents required in the developer portal: server members and message content. presence
 is not requested (it is only an outbound status).
+
+### music extraction
+
+metadata lookup and playback both use yt-dlp's standard configuration under the bot's OS
+account. for native installs, install yt-dlp with its EJS challenge solver and a supported
+JavaScript runtime such as Deno; see the [yt-dlp EJS instructions](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
+the Docker image already includes these components.
+
+on Linux, put yt-dlp options in `$HOME/.config/yt-dlp/config`. for the container, mount an
+operator-owned file at `/home/krotonik/.config/yt-dlp/config`, for example by adding this to
+`docker run`:
+
+```sh
+--mount type=bind,src=/absolute/path/yt-dlp.conf,dst=/home/krotonik/.config/yt-dlp/config,readonly
+```
+
+for a YouTube bot challenge, test from the bot's account or running container. these commands
+check metadata and audio separately without changing installed versions:
+
+```sh
+yt-dlp --version
+deno --version
+yt-dlp --simulate --no-playlist -f bestaudio -- 'https://www.youtube.com/watch?v=Y767LSz8-Us'
+yt-dlp --no-playlist -f bestaudio -o - -- 'https://www.youtube.com/watch?v=Y767LSz8-Us' | ffmpeg -hide_banner -loglevel error -i pipe:0 -t 5 -f null -
+```
+
+inspect challenge-solver warnings before choosing a runtime update or authentication remedy.
+if cookies are required, configure `--cookies /path/to/cookies.txt` or
+`--cookies-from-browser BROWSER` in yt-dlp's config; see the
+[yt-dlp cookie instructions](https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp).
+a container needs an accessible cookie file at the configured container path, writable by the
+bot account because yt-dlp may save the cookie jar. keep credentials outside the image and
+repository. cookies may expire and do not guarantee YouTube access.
+
+music logs retain bounded, redacted extractor warnings; interaction errors refer to those logs.
+the dashboard shows `Starting` until source audio reaches the mixer. a bounded audio buffer
+isolates pipe reads from the mixer; a download underrun inserts silence while the buffer refills.
+inserted silence does not advance displayed progress or reset the source-stall watchdog.
+local progress does not confirm audible delivery to listeners. terminal voice failures trigger
+a fresh connection and restart the interrupted track from the beginning.
 
 ### troubleshooting
 

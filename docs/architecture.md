@@ -177,28 +177,38 @@ render are ignored.
 
 ### music
 
-One voice connection to `channels.voice`, kept alive for the process lifetime: a 1 s actor tick
-rejoins after a kick or channel change, and serenity forwards voice state updates to songbird for
-transparent reconnects. A connection attempt runs off the actor, and a track interrupted by a
-lost connection is queued again at the front. A single actor task owns the queue, the current
-track and the dashboard message, so commands and controls only send messages; no queue state is
-shared behind locks.
+One voice connection to `channels.voice`, kept alive for the process lifetime. the actor starts
+playback only after a Songbird driver-ready event. cached channel membership detects moves and
+kicks but does not establish readiness. terminal driver failure or changed voice-server details
+requeue the interrupted track once, preserving its ID, and renew the gateway session off the
+actor with throttled retries. connection generations and session identity reject obsolete events.
+Songbird handles session-only reconnects transparently. a single actor task owns the queue,
+the current track and the dashboard message; commands and controls only send messages.
 
-Playback is `yt-dlp -f bestaudio | ffmpeg -f f32le 48k stereo`, wrapped as a non-seekable
-songbird input (only one track plays at a time, so gapless mixing is not a concern). YouTube and
-SoundCloud metadata comes from `yt-dlp` using only the matching single-track extractor.
-Spotify metadata comes from the public track embed. the resolver ranks up to six YouTube search
-results by title, artist and duration, then checks only the chosen video for an audio-only format
-in a `yt-dlp` simulation. it queues the canonical video URL, not a direct media URL.
+Playback is `yt-dlp -f bestaudio | ffmpeg -f f32le 48k stereo`. a pipe worker feeds a bounded
+PCM queue; the mixer reads packets without waiting on the pipe. startup prefill runs off the
+actor, and underruns insert silence until the reserve rebuilds, preserving source audio order.
+progress and the stall watchdog count delivered source frames, excluding inserted silence.
+stopping a track cancels the producer and kills/reaps both pipeline processes.
+YouTube and SoundCloud metadata comes from `yt-dlp` using only the matching single-track extractor.
+SoundCloud short links expand through a bounded, validated redirect chain before extraction;
+only canonical track URLs reach playback. both yt-dlp paths share standard configuration
+discovery and retain bounded, redacted diagnostics. Spotify metadata comes from the public track
+embed. the resolver ranks up to six YouTube search results by exact title, complete artist
+credits and duration. featured and producer credits may appear around the title in a different
+order. it checks only the chosen video for an audio-only format in a `yt-dlp` simulation and
+queues the canonical video URL.
 The actor resolves `/music remove id:<number>` by position in the live queue. Autocomplete
 searches upcoming tracks without playback maintenance or dashboard updates. Each track uses
 its `/music play` or dashboard Add modal interaction snowflake as its ID. Autocomplete sends
 `track:<id>` and the dashboard sends a decimal ID string, so position changes do not retarget
 selections. A stale selection removes nothing, even after a restart.
 
-`channels.music` holds one bot message with two embeds ("Now playing" / "Paused" / "Idle", and
-the queue) plus a button row (resume, pause, skip, add) and a select menu that removes a queued
-track. Every control and every `/music` subcommand requires the caller to be connected to
+`channels.music` holds one bot message with two embeds ("Starting" / "Now playing" / "Paused" /
+"Idle", and the queue) plus a button row (resume, pause, skip, add) and a select menu that removes
+a queued track. playback is promoted from starting only after nonzero local progress; driver and
+track errors are distinct from ordinary completion. local progress does not prove remote audio
+delivery. every control and every `/music` subcommand requires the caller to be connected to
 `channels.voice`. The dashboard updates every 5 s while a track plays and is recreated when
 deleted. Startup sweeps stale dashboards from previous runs on a best-effort basis.
 Initialisation fails when the configured channels are missing, wrong-typed, in another guild,

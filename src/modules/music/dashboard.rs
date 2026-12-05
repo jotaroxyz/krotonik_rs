@@ -31,6 +31,7 @@ pub struct TrackView {
     pub title: String,
     pub duration: Option<u64>,
     pub thumbnail: Option<String>,
+    pub started: bool,
 }
 
 pub struct QueueView {
@@ -107,6 +108,7 @@ pub fn render(view: &View) -> (Vec<CreateEmbed>, Vec<CreateActionRow>) {
     let (title, color) = match (&view.current, view.paused) {
         (None, _) => ("Idle", 0x000080u32),
         (Some(_), true) => ("Paused", 0xff0000u32),
+        (Some(current), false) if !current.started => ("Starting", 0x000080u32),
         (Some(_), false) => ("Now playing", 0x000080u32),
     };
     let date = Local::now().format("%H:%M - %d/%m/%y");
@@ -255,6 +257,7 @@ mod tests {
             title: "A song".into(),
             duration: Some(200),
             thumbnail: None,
+            started: true,
         }
     }
 
@@ -287,6 +290,20 @@ mod tests {
         assert_eq!(json(&embeds[1])["title"], "Queue");
         // one row: queue is empty, so no select menu.
         assert_eq!(rows.len(), 1);
+
+        let mut starting = track();
+        starting.started = false;
+        let (embeds, _) = render(&view(
+            Some(TrackView {
+                started: false,
+                ..track()
+            }),
+            true,
+            0,
+        ));
+        assert_eq!(json(&embeds[0])["title"], "Paused");
+        let (embeds, _) = render(&view(Some(starting), false, 0));
+        assert_eq!(json(&embeds[0])["title"], "Starting");
 
         let (embeds, _) = render(&view(Some(track()), true, 10));
         assert_eq!(json(&embeds[0])["title"], "Paused");
@@ -333,6 +350,7 @@ mod tests {
             title: first.title.clone(),
             duration: first.duration,
             thumbnail: None,
+            started: true,
         });
         assert_queue(
             &view,
