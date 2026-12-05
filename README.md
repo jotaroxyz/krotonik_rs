@@ -39,6 +39,58 @@ the same Discord application is removed.
 
 Layout, module lifecycle and design constraints: [docs/architecture.md](docs/architecture.md).
 
+## Docker on Windows
+
+install WSL 2 from an administrator PowerShell. Docker Desktop manages its own Linux environment;
+a separate Ubuntu distribution is not required:
+
+```powershell
+wsl --install --no-distribution --web-download
+wsl --update
+```
+
+restart Windows if prompted. then install Docker Desktop from PowerShell:
+
+```powershell
+winget install --id Docker.DockerDesktop --exact --source winget --accept-source-agreements --accept-package-agreements --override 'install --quiet --accept-license --backend=wsl-2 --user'
+```
+
+open Docker Desktop from the Start menu and wait until the engine is running. use the WSL 2
+backend and Linux containers. open a new PowerShell so the Docker CLI is on `PATH`, then verify:
+
+```powershell
+wsl --version
+docker version
+docker run --rm hello-world
+```
+
+complete the [database and environment setup](#setup). in `.env`, use
+`host.docker.internal` instead of `localhost` or `127.0.0.1` in `DATABASE_URL` when MariaDB runs
+on Windows. use the database server's hostname for a remote database. MariaDB must accept TCP
+connections and allow the bot account from the container network. `--env-file` takes literal
+`KEY=value` lines without shell expansion or surrounding quotes.
+
+stop any native bot instance using the same database. from this repository's root in PowerShell:
+
+```powershell
+docker build -t krotonik .
+docker run -d --name krotonik --init --stop-timeout 60 --env-file .env krotonik
+docker logs -f krotonik
+```
+
+no published ports or host networking are needed. `Ctrl+C` exits the log follower, leaving the
+bot running. look for `Startup complete` in the logs.
+
+```powershell
+docker stop krotonik
+docker start krotonik
+```
+
+after changing `.env` or rebuilding the image, stop and remove the container with
+`docker stop krotonik` and `docker rm krotonik`, then repeat `docker run`. restarting the existing
+container keeps its original environment and image. Docker Desktop must be running while the
+bot is in use.
+
 ## Docker on Linux
 
 from the repository root, build the image (Linux amd64 or arm64). no credentials are needed to build:
